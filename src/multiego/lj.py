@@ -63,80 +63,84 @@ def create_linearized_mask(
 
 def set_sig_epsilon(meGO_LJ, parameters):
     """
-    Set sigma and epsilon for all LJ interactions based on probability and distance.
+    Set sigma and epsilon of the learned LJ interactions from the training and
+    reference (RC) contact probabilities.
 
-    Attractive interactions are assigned when the training probability exceeds the
-    adaptive threshold relative to the RC distribution. Repulsive interactions are
-    assigned when training probability is above MD threshold but below the attractive
-    threshold. 1-4 interactions are always kept repulsive.
+    For every contact, with eps_p = max(0, epsilon_prior) (repulsive priors
+    have zero energy) and
 
-    With x = ln(p_MD / max(p_RC, p_RC^th)) / ln(1 / p_RC^th) and eps_p the
-    prior energy (0 for repulsive priors), the attractive epsilon is
-    eps_p + (eps_0 - eps_p) * x (``--reweighting interpolate``, between the
-    prior and eps_0) or eps_p + eps_0 * x (``--reweighting additive``, eps_0
-    is the largest energy added to the prior). It is attractive when it
-    exceeds epsilon_min; otherwise (training above its threshold, RC above the
-    MD threshold) the contact is repulsive with c12 = rep (d_MD / d_RC)^12,
-    clipped to [0.05, 2] rep, for both rules.
+        x = ln(p_MD / max(p_RC, p_RC^th)) / ln(1 / p_RC^th),
+
+    the corrected energy is
+
+        eps = eps_p + eps_0 * x                 (--reweighting additive)
+        eps = eps_p + (eps_0 - eps_p) * x       (--reweighting interpolate)
+
+    Only contacts sampled in the training (p_MD > p_MD^th) are learned; the
+    others keep the prior. A learned contact is
+
+    * attractive if eps > epsilon_min: epsilon = eps, sigma = d_MD / 2^(1/6);
+    * otherwise repulsive, if the reference samples it (p_RC > p_MD^th):
+      c12 = rep * (d_MD / d_RC)^12, clipped to [0.05, 2] rep;
+    * otherwise it keeps the prior.
+
+    p_RC^th (column ``rc_threshold``) comes from
+    contacts.initialize_molecular_contacts and depends on the rule.
 
     Parameters
     ----------
     meGO_LJ : pd.DataFrame
-        DataFrame containing LJ parameters including probability thresholds.
+        Contacts with probability, rc_probability, md_threshold, rc_threshold,
+        epsilon_prior, sigma_prior, epsilon_0, distance, rc_distance, rep.
     parameters : argparse.Namespace
-        Parsed arguments (``learn_tolerance`` is now read from ``config``).
+        Parsed arguments (``reweighting``).
 
     Returns
     -------
     pd.DataFrame
-        Updated DataFrame with epsilon and sigma columns set.
+        The contacts with epsilon, sigma and learned set; contacts with
+        epsilon NaN or 0 are removed.
     """
-    # first: all contacts are set as for the prior model
-    # these contacts are not considered as learned so can be overriden
+    # Start from the prior: these contacts are not learned and can be overridden.
     meGO_LJ["learned"] = 0
     meGO_LJ["epsilon"] = meGO_LJ["epsilon_prior"]
     meGO_LJ["sigma"] = meGO_LJ["sigma_prior"]
 
-    # Precompute shared sub-expression (used in both attractive and repulsive conditions)
-    eps_prior_pos = np.maximum(0.0, meGO_LJ["epsilon_prior"])
+    p_md = meGO_LJ["probability"]
+    p_rc = meGO_LJ["rc_probability"]
+    md_th = meGO_LJ["md_threshold"]
+    rc_th = meGO_LJ["rc_threshold"]
 
-    # Attractive interactions
-    # These are defined only if the training probability is greater than MD_threshold and
-    # by comparing them with RC_probabilities so that the resulting epsilon is between eps_min and eps_0
-    condition = (
-        meGO_LJ["probability"]
-        > meGO_LJ["limit_rc_att"] * np.maximum(meGO_LJ["rc_probability"], meGO_LJ["rc_threshold"])
-    ) & (meGO_LJ["probability"] > meGO_LJ["md_threshold"])
-    # slope: 'interpolate' -> eps between eps_prior and eps_0; 'additive' -> eps_0 is the largest
-    # energy added to the prior (the thresholds of contacts.initialize_molecular_contacts match the rule)
+    # Energy of the prior (a negative epsilon_prior is a c12, i.e. zero energy).
+    eps_p = np.maximum(0.0, meGO_LJ["epsilon_prior"])
     if getattr(parameters, "reweighting", "interpolate") == "additive":
-        scale = meGO_LJ["epsilon_0"]
+        scale = meGO_LJ["epsilon_0"]  # eps_0 = largest energy added to the prior
     else:
-        scale = meGO_LJ["epsilon_0"] - eps_prior_pos
-    with np.errstate(divide="ignore"):
-        meGO_LJ.loc[condition, "epsilon"] = eps_prior_pos - (scale / np.log(meGO_LJ["rc_threshold"])) * (
-            np.log(meGO_LJ["probability"] / (np.maximum(meGO_LJ["rc_probability"], meGO_LJ["rc_threshold"])))
-        )
-    meGO_LJ.loc[condition, "learned"] = 1
-    meGO_LJ.loc[condition, "sigma"] = meGO_LJ["distance"] / 2.0 ** (1.0 / 6.0)
+        scale = meGO_LJ["epsilon_0"] - eps_p  # eps between eps_p and eps_0
 
-    # Repulsive interactions (probability above MD threshold but below attractive threshold)
-    # this is used only when MD_th < MD_p < limit_rc_att*RC_p
-    condition = (
-        (
-            meGO_LJ["probability"]
-            <= meGO_LJ["limit_rc_att"] * np.maximum(meGO_LJ["rc_probability"], meGO_LJ["rc_threshold"])
-        )
-        & (meGO_LJ["probability"] > meGO_LJ["md_threshold"])
-        & (meGO_LJ["rc_probability"] > meGO_LJ["md_threshold"])
-    )
-    sub = meGO_LJ.loc[condition]
-    meGO_LJ.loc[condition, "epsilon"] = (-sub["rep"] * (sub["distance"] / sub["rc_distance"]) ** 12).clip(
+    # Corrected energy of every contact.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        x = np.log(p_md / np.maximum(p_rc, rc_th)) / np.log(1.0 / rc_th)
+    eps = eps_p + scale * x
+
+    # Only contacts sampled in the training are learned; unseen contacts keep the prior.
+    seen = p_md > md_th
+
+    # Attractive: corrected energy above epsilon_min.
+    att = seen & (eps > config.epsilon_min)
+    meGO_LJ.loc[att, "epsilon"] = eps[att]
+    meGO_LJ.loc[att, "sigma"] = meGO_LJ.loc[att, "distance"] / 2.0 ** (1.0 / 6.0)
+    meGO_LJ.loc[att, "learned"] = 1
+
+    # Repulsive: corrected energy at or below epsilon_min, contact sampled in the reference.
+    rep = seen & ~att & (p_rc > md_th)
+    sub = meGO_LJ.loc[rep]
+    meGO_LJ.loc[rep, "epsilon"] = (-sub["rep"] * (sub["distance"] / sub["rc_distance"]) ** 12).clip(
         lower=-2 * sub["rep"], upper=-0.05 * sub["rep"]
     )
-    meGO_LJ.loc[condition, "learned"] = 1
+    meGO_LJ.loc[rep, "learned"] = 1
 
-    # for repulsive interactions reset sigma to its effective value for consistent merging
+    # Repulsive interactions: sigma set to its effective value, for consistent merging.
     meGO_LJ.loc[(meGO_LJ["epsilon"] < 0.0), "sigma"] = (-meGO_LJ["epsilon"]) ** (1.0 / 12.0) / (2.0 ** (1.0 / 6.0))
 
     meGO_LJ.dropna(subset=["epsilon"], inplace=True)

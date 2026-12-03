@@ -307,49 +307,84 @@ def check_intra_domain_complementarity(matrices):
                 f"Learning flag complementarity not satisfied for {group} " "(e.g. intra-inter domain splitting)"
             )
 
+def _probability_threshold(probability, mask, p_to_learn):
+    """
+    Sampling threshold of a contact matrix: the smallest probability p such
+    that the contacts with probability >= p (sorted in decreasing order)
+    cover a fraction ``p_to_learn`` of the total probability mass of the
+    contacts selected by ``mask``.
+
+    Used for the training matrix (p_MD^th) and, with the additive rule, for
+    the reference matrix (p_RC^th).
+
+    Parameters
+    ----------
+    probability : array-like
+        Contact probabilities.
+    mask : array-like of bool
+        Contacts to consider (learned contacts).
+    p_to_learn : float
+        Fraction of the probability mass to cover, in (0, 1].
+
+    Returns
+    -------
+    float
+        The threshold, or 1.0 when the selected contacts have zero total
+        probability (no threshold can be defined).
+    """
+    p_sort = np.sort(np.asarray(probability, dtype=float)[np.asarray(mask, dtype=bool)])[::-1]
+    norm = np.sum(p_sort)
+    if norm == 0:
+        return 1.0
+    above = np.where(np.cumsum(p_sort) / norm > p_to_learn)[0]
+    # p_to_learn = 1 (or rounding at the end of the cumulative sum): take the smallest probability
+    index = above[0] if len(above) else len(p_sort) - 1
+    return float(p_sort[index])
+
 
 def initialize_molecular_contacts(contact_matrix, prior_matrix, args, reference):
     """
-    Annotate a training contact matrix with adaptive probability thresholds
-    and prior LJ parameters derived from the corresponding reference matrix.
+    Annotate a training contact matrix with the sampling thresholds and the
+    parameters used by the reweighting (``lj.set_sig_epsilon``).
 
-    The adaptive MD threshold ``md_threshold`` is the smallest probability
-    value such that the cumulative sum of sorted (descending) learned
-    probabilities covers ``config.p_to_learn`` of the total mass. When no
-    contacts are learned (norm = 0), the threshold defaults to 1.
+    * ``md_threshold`` (p_MD^th): sampling threshold of the training matrix
+      (``_probability_threshold`` of the learned training contacts, with
+      ``config.p_to_learn``). Contacts below it are not learned.
+    * ``rc_threshold`` (p_RC^th): floor of the reference probability in
+      x = ln(p_MD / max(p_RC, p_RC^th)) / ln(1 / p_RC^th). It depends on the
+      rule (``--reweighting``):
 
-    Two per-contact threshold columns are added, consistent with the
-    reweighting rule (``--reweighting``, see ``lj.set_sig_epsilon``):
+      - additive: the sampling threshold of the reference matrix, defined
+        like p_MD^th from the reference probabilities and independent of the
+        energies; p_MD^th if the reference has no contacts. Then the largest
+        attractive correction is exactly eps_0 and eps_0 -> 0 gives the prior.
+      - interpolate (previous rule, unchanged):
+        p_MD^th ** ((eps_0 - eps_p) / (eps_0 - epsilon_min)), so that a
+        contact at both thresholds gets exactly epsilon_min.
 
-    - ``rc_threshold``: the floor of the RC probability, defined so that a
-      contact at ``md_threshold`` against an RC at ``rc_threshold`` gets
-      exactly ``epsilon_min``. With the additive rule it is also the scale at
-      which the largest correction is exactly ``epsilon_0``.
-    - ``limit_rc_att``: the ratio p_MD / max(p_RC, rc_threshold) above which
-      the learned epsilon exceeds ``epsilon_min`` (attractive contact).
-      Values below 1 arising from negative ``epsilon_prior`` are clamped to 1.
+    * ``limit_rc_att``: the ratio p_MD / max(p_RC, p_RC^th) at which the
+      corrected epsilon equals epsilon_min. Diagnostic only: set_sig_epsilon
+      decides attractive / repulsive on epsilon itself.
 
     Parameters
     ----------
     contact_matrix : pd.DataFrame
-        Training contact matrix with at least columns ``probability`` and
-        ``learned`` (boolean flag derived from the reference ``rc_learned``).
+        Training contact matrix with at least columns ``probability``,
+        ``cutoff`` and ``learned``.
     prior_matrix : pd.DataFrame
-        Corresponding reference contact matrix with column ``epsilon_prior``.
+        Corresponding reference matrix with columns ``rc_probability``,
+        ``rc_learned`` and ``epsilon_prior``.
     args : argparse.Namespace
-        Parsed arguments (the per-reference ``reference["epsilon"]`` entry is
-        used; ``p_to_learn`` and ``epsilon_min`` are now read from ``config``).
+        Parsed arguments (``reweighting``).
     reference : dict
-        Single input_refs entry; ``reference["reference"]`` (name string) and
-        ``reference["epsilon"]`` (= epsilon_0, the maximum interaction energy)
-        are used.
+        Single input_refs entry; ``reference["reference"]`` (name) and
+        ``reference["epsilon"]`` (eps_0) are used.
 
     Returns
     -------
     pd.DataFrame
-        The input ``contact_matrix`` with added columns: ``reference``,
-        ``epsilon_0``, ``md_threshold``, ``rc_threshold``, and
-        ``limit_rc_att``.
+        The input ``contact_matrix`` with added columns ``reference``,
+        ``epsilon_0``, ``md_threshold``, ``rc_threshold`` and ``limit_rc_att``.
     """
     # use prior matrix learned flag by matching everywhere contact matrix is not H (cutoff=0)
     contact_matrix.loc[contact_matrix["cutoff"] != 0, "learned"] = prior_matrix["rc_learned"].to_numpy()
@@ -357,49 +392,38 @@ def initialize_molecular_contacts(contact_matrix, prior_matrix, args, reference)
     # (one integer per row) rather than as one Python string per row.
     contact_matrix["reference"] = pd.Categorical([reference["reference"]] * len(contact_matrix))
 
-    p_sort = np.sort(contact_matrix["probability"].loc[contact_matrix["learned"]].to_numpy())[::-1]
-    norm = np.sum(p_sort)
-    if norm == 0:
-        md_threshold = 1
-    else:
-        md_threshold = p_sort[np.min(np.where(np.cumsum(p_sort) / norm > config.p_to_learn)[0])]
-
+    # Sampling threshold of the training matrix.
+    md_threshold = _probability_threshold(
+        contact_matrix["probability"], contact_matrix["learned"], config.p_to_learn
+    )
     contact_matrix["epsilon_0"] = reference["epsilon"]
     contact_matrix["md_threshold"] = md_threshold
+
     # Energy of the prior: c12-only (repulsive) priors count as zero.
+    # (pandas arithmetic: prior_matrix is aligned on the index)
     eps_p = np.maximum(0, prior_matrix["epsilon_prior"])
     eps_0 = contact_matrix["epsilon_0"]
-    # rc_threshold is defined so that a contact at the MD threshold against an RC at its
-    # threshold gets exactly epsilon_min; limit_rc_att is the probability ratio at which the
-    # learned epsilon equals epsilon_min (see lj.set_sig_epsilon).
-    if getattr(args, "reweighting", "interpolate") == "additive":
-        # eps = eps_p + eps_0 * ln(ratio) / ln(1 / rc_threshold)
-        # Where eps_p + eps_0 <= epsilon_min no contact can become attractive (the largest correction is
-        # eps_0): the floor is then the MD threshold and limit_rc_att is infinite (always repulsive/prior).
-        # (pandas arithmetic: prior_matrix is aligned on the index, as in the rest of this function)
-        reach = eps_0 + eps_p - config.epsilon_min
-        can_attract = reach > 0
-        with np.errstate(divide="ignore", invalid="ignore"):
-            contact_matrix["rc_threshold"] = (md_threshold ** (eps_0 / reach)).where(can_attract, md_threshold)
-            contact_matrix["limit_rc_att"] = (
-                contact_matrix["rc_threshold"] ** ((eps_p - config.epsilon_min) / eps_0)
-            ).where(can_attract, np.inf)
-    else:
-        # eps = eps_p + (eps_0 - eps_p) * ln(ratio) / ln(1 / rc_threshold)
-        contact_matrix["rc_threshold"] = md_threshold ** ((eps_0 - eps_p) / (eps_0 - config.epsilon_min))
-        contact_matrix["limit_rc_att"] = contact_matrix["rc_threshold"] ** (
-            (eps_p - config.epsilon_min) / (eps_0 - eps_p)
-        )
 
-    # When epsilon_prior is negative the formula can produce limit_rc_att < 1,
-    # which would incorrectly suppress learning. Clamp to 1 in those cases.
-    contact_matrix.loc[
-        (contact_matrix["limit_rc_att"] < 1) & (prior_matrix["epsilon_prior"] < 0),
-        "limit_rc_att",
-    ] = 1
+    if getattr(args, "reweighting", "interpolate") == "additive":
+        # Floor of the reference probability: its own sampling threshold, like md_threshold.
+        rc_threshold = _probability_threshold(
+            prior_matrix["rc_probability"], prior_matrix["rc_learned"], config.p_to_learn
+        )
+        if rc_threshold >= 1.0:  # the reference has no contacts: use the MD threshold
+            rc_threshold = md_threshold
+        contact_matrix["rc_threshold"] = rc_threshold
+        # eps = eps_p + eps_0 * x  ->  eps = epsilon_min at ratio = rc_threshold ** ((eps_p - epsilon_min) / eps_0)
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            contact_matrix["limit_rc_att"] = rc_threshold ** ((eps_p - config.epsilon_min) / eps_0)
+    else:
+        # eps = eps_p + (eps_0 - eps_p) * x, with a contact at both thresholds at exactly epsilon_min
+        contact_matrix["rc_threshold"] = md_threshold ** ((eps_0 - eps_p) / (eps_0 - config.epsilon_min))
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            contact_matrix["limit_rc_att"] = contact_matrix["rc_threshold"] ** (
+                (eps_p - config.epsilon_min) / (eps_0 - eps_p)
+            )
 
     return contact_matrix
-
 
 def _path_to_matrix_name(path, inputs_dir):
     """
