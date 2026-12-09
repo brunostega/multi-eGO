@@ -338,7 +338,7 @@ def validate_args(args):
 
         if getattr(args, "reweighting", "interpolate") == "additive":
             # additive: epsilon_0 is the largest energy added to the prior; any positive value is meaningful
-            if not ref["epsilon"] > 0:
+            if not ref["epsilon"] >= 0:
                 raise ValueError(f"--epsilon ({ref['epsilon']}) must be greater than 0 with --reweighting additive")
         elif ref["epsilon"] < config.epsilon_min:
             raise ValueError(

@@ -112,10 +112,13 @@ def set_sig_epsilon(meGO_LJ, parameters):
     rc_th = meGO_LJ["rc_threshold"]
 
     # Energy of the prior (a negative epsilon_prior is a c12, i.e. zero energy).
-    eps_p = np.maximum(0.0, meGO_LJ["epsilon_prior"])
+    rep_prior = meGO_LJ["epsilon_prior"] <= 0
     if getattr(parameters, "reweighting", "interpolate") == "additive":
+        #eps_p = meGO_LJ["epsilon_prior"].where(~rep_prior, config.epsilon_min)
+        eps_p = np.maximum(0.0, meGO_LJ["epsilon_prior"])
         scale = meGO_LJ["epsilon_0"]  # eps_0 = largest energy added to the prior
     else:
+        eps_p = np.maximum(0.0, meGO_LJ["epsilon_prior"])
         scale = meGO_LJ["epsilon_0"] - eps_p  # eps between eps_p and eps_0
 
     # Corrected energy of every contact.
@@ -124,7 +127,20 @@ def set_sig_epsilon(meGO_LJ, parameters):
     eps = eps_p + scale * x
 
     # Only contacts sampled in the training are learned; unseen contacts keep the prior.
+    # Contacts between eps_t and epsilon_min are rounded up to epsilon_min; eps_t keeps the
+    # p_MD-weighted attraction of the whole band (0, epsilon_min] (LJ is not used below epsilon_min).
     seen = p_md > md_th
+    band = seen & (eps > 0) & (eps <= config.epsilon_min)
+    if band.any():
+        e_b = eps[band].to_numpy()
+        w_b = p_md[band].to_numpy()
+        order = np.argsort(-e_b)
+        cum = np.cumsum(w_b[order] * config.epsilon_min)
+        k = min(np.searchsorted(cum, (w_b * e_b).sum()), len(e_b) - 1)
+        eps_t = e_b[order][k]
+        promote = band & (eps >= eps_t)
+        eps = eps.where(~promote, config.epsilon_min * (1 + 1e-9))  # just above epsilon_min -> attractive
+        _term.note(f"band (0, epsilon_min]: eps_t = {eps_t:.4f}, {int(promote.sum())} of {int(band.sum())} promoted")
 
     # Attractive: corrected energy above epsilon_min.
     att = seen & (eps > config.epsilon_min)
