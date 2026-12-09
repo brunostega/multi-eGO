@@ -754,6 +754,75 @@ def _hbond_prior_companions(meGO_LJ, prior):
     return comp
 
 
+def learn_hbond_pairs(rows, prior, settings, mode="energy_distance", epsilon_0=None):
+    """
+    Learn the hydrogen bond per donor/acceptor pair (``--hbond_learn``).
+
+    ``rows`` are the frozen backbone H-O / N-O contacts (not learned as Lennard-Jones). For the
+    same-chain H-O ones seen in the training (p_MD > p_MD^th), with the x of the Lennard-Jones rule,
+        x = ln(p_MD / max(p_RC, p_RC^th)) / ln(1 / p_RC^th),
+    the depth offset is d_eps = epsilon_0 * x (added to eps_local / eps_nonlocal), and with
+    ``mode == "energy_distance"`` the plateau distance is
+        r0 = settings.r0 * d_MD / d_RC                (pairs the reference forms, p_RC > p_MD^th)
+        r0 = d_MD * settings.r0 / median(d_RC)        (other pairs).
+    The matrix distances are a short-biased exponential average (make_mat), so only their ratio
+    is meaningful: the reference-based scaling cancels the bias.
+
+    epsilon_0: kJ/mol, or None for the epsilon of the input reference (row "epsilon_0").
+
+    Returns a list of [donor sb_type, acceptor sb_type, d_eps, r0] (r0 NaN = unchanged) and a
+    short summary string.
+    """
+    from . import hbond as _hb
+
+    if mode == "none" or rows.empty:
+        return [], ""
+    role_i = rows["ai"].astype(str).map(prior.sb_role).fillna(0).to_numpy(dtype=np.intp)
+    role_j = rows["aj"].astype(str).map(prior.sb_role).fillna(0).to_numpy(dtype=np.intp)
+    role_h, role_o = _hb.ROLE_INDEX["H"], _hb.ROLE_INDEX["O"]
+    is_ho = ((role_i == role_h) & (role_j == role_o)) | ((role_i == role_o) & (role_j == role_h))
+    same = rows["same_chain"].astype(bool).to_numpy()
+    r = rows.loc[is_ho & same]
+    if r.empty:
+        return [], ""
+    swap = (r["ai"].astype(str).map(prior.sb_role) == role_o).to_numpy()
+    donor = np.where(swap, r["aj"].astype(str), r["ai"].astype(str))
+    acceptor = np.where(swap, r["ai"].astype(str), r["aj"].astype(str))
+    p_md, p_rc = r["probability"].to_numpy(float), r["rc_probability"].to_numpy(float)
+    md_th, rc_th = r["md_threshold"].to_numpy(float), r["rc_threshold"].to_numpy(float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        x = np.log(p_md / np.maximum(p_rc, rc_th)) / np.log(1.0 / rc_th)
+    seen = p_md > md_th
+    eps0 = r["epsilon_0"].to_numpy(float) if epsilon_0 is None else float(epsilon_0)
+    d_eps = np.where(seen, eps0 * x, 0.0)
+    r0 = np.full(len(r), np.nan)
+    note = ""
+    if mode == "energy_distance":
+        d_md, d_rc = r["distance"].to_numpy(float), r["rc_distance"].to_numpy(float)
+        ok = seen & (d_md > 0) & (d_rc > 0) & (p_rc > md_th)
+        scale = settings.r0 / np.median(d_rc[ok]) if ok.any() else 1.0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            from_ref = settings.r0 * d_md / d_rc
+        r0 = np.where(ok, from_ref, np.where(seen & (d_md > 0), scale * d_md, np.nan))
+        note = f"; r0 from d_MD/d_RC for {int(ok.sum())} rows, d_MD x {scale:.3f} for the others"
+    out = {}
+    for dn, ac, de, rr, s in zip(donor, acceptor, d_eps, r0, seen):
+        if not s or not np.isfinite(de):
+            continue
+        key = (dn, ac)
+        if key not in out or abs(de) > abs(out[key][0]):
+            out[key] = (float(de), float(rr))
+    learned = [[d, a, de, rr] for (d, a), (de, rr) in out.items()]
+    if not learned:
+        return [], ""
+    de_all = np.array([v[0] for v in out.values()])
+    summary = (
+        f"--hbond_learn {mode}: {len(learned)} donor/acceptor pairs, d_eps "
+        f"[{de_all.min():.3f}, {de_all.max():.3f}] kJ/mol, median {np.median(de_all):.3f}{note}"
+    )
+    return learned, summary
+
+
 def generate_LJ(meGO_ensemble, train_dataset, parameters, prior):
     """
     Generates production LJ interactions from the training dataset.
@@ -812,6 +881,16 @@ def generate_LJ(meGO_ensemble, train_dataset, parameters, prior):
         sb_resnum = dict(zip(top["sb_type"].astype(str), top["resnum"].astype(int)))
         frozen = _hbond_frozen_mask(meGO_LJ, prior, sb_resnum, min_sep)
         _term.note(f"--hbond: {int(frozen.sum())} non-local backbone H-O / N-O contacts not learned")
+        learned, summary = learn_hbond_pairs(
+            meGO_LJ.loc[frozen],
+            prior,
+            settings,
+            getattr(parameters, "hbond_learn", "none"),
+            getattr(parameters, "hbond_epsilon_0", None),
+        )
+        parameters.hbond_learned = learned  # read by openmm_backend.paramfile
+        if summary:
+            _term.note(summary)
         meGO_LJ = meGO_LJ.loc[~frozen]
 
     needed_fields = [

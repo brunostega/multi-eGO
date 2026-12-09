@@ -417,6 +417,9 @@ def from_generation(meGO_ensemble, nonbonded_model, meGO_LJ_14, parameters, attr
         if nonbonded_model.prior.backbone_c12 is None:
             raise ValueError("--hbond: the prior has no polar-backbone rule (generate_MG_prior(..., hbond=True))")
         file_attrs["hbond"] = settings.to_json()
+        learned = getattr(parameters, "hbond_learned", None)
+        if learned:
+            file_attrs["hbond_learned"] = json.dumps(learned)
     file_attrs.update(attrs or {})
     cmap = None
     if file_attrs["backbone"] == "cmap":

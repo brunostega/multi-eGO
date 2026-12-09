@@ -93,8 +93,8 @@ def energy_expression(settings):
     return ";".join(
         [
             f"select({local}, c12/r^12 - c6/r^6, c12p/r^12 - c6p/r^6 + ehb)",
-            f"ehb = -select({far}, {_f(settings.epsilon_nonlocal)}, {_f(settings.epsilon_local)})"
-            f"*exp(-max(r - {_f(settings.r0)}, 0)^2/{_f(2.0 * settings.width**2)})*aNHO*aHOC",
+            f"ehb = -(select({far}, {_f(settings.epsilon_nonlocal)}, {_f(settings.epsilon_local)}) + dehb(dt, at))"
+            f"*exp(-max(r - r0hb(dt, at), 0)^2/{_f(2.0 * settings.width**2)})*aNHO*aHOC",
             *angular("aNHO", "angle(d2, d1, a1)", settings.donor_theta0, settings.donor_width),
             *angular("aHOC", "angle(d1, a1, a2)", settings.acceptor_theta0, settings.acceptor_width),
             "r = distance(d1, a1)",
@@ -142,7 +142,7 @@ def classify_pairs(pairs, donors, acceptors, resnums, within5, settings):
     return kept, local_learned, dropped
 
 
-def make_force(settings, c6, c12, c6p, c12p, donor_types, acceptor_types):
+def make_force(settings, c6, c12, c6p, c12p, donor_types, acceptor_types, deps=None, r0t=None):
     """
     The CustomHbondForce with its tables; donors, acceptors and exclusions
     are added by the builder.
@@ -161,7 +161,12 @@ def make_force(settings, c6, c12, c6p, c12p, donor_types, acceptor_types):
     force.addPerAcceptorParameter("ares")
     sub = np.ix_(donor_types, acceptor_types)
     # Discrete2DFunction: the first index (donor type) varies fastest.
-    for name, table in (("c6hb", c6), ("c12hb", c12), ("c6hbp", c6p), ("c12hbp", c12p)):
+    # learned depth offsets and plateau distances (--hbond_learn); default: none
+    n = np.asarray(c6).shape[0]
+    deps = np.zeros((n, n)) if deps is None else deps
+    r0t = np.full((n, n), float(settings.r0)) if r0t is None else r0t
+    tables = (("c6hb", c6), ("c12hb", c12), ("c6hbp", c6p), ("c12hbp", c12p), ("dehb", deps), ("r0hb", r0t))
+    for name, table in tables:
         values = np.asarray(table, float)[sub].ravel(order="F").tolist()
         force.addTabulatedFunction(name, openmm.Discrete2DFunction(nd, na, values))
     force.setNonbondedMethod(openmm.CustomHbondForce.CutoffPeriodic)

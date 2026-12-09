@@ -36,6 +36,7 @@ not on the number of copies.
 
 from __future__ import annotations
 
+import json
 import math
 from collections import deque
 
@@ -188,12 +189,12 @@ def _assemble(molecules, composition, c6, c12, box_vectors, cutoff, com_interval
 
     hb_f, hb_types = None, None
     if hbond is not None:
-        settings, c6p, c12p = hbond
+        settings, c6p, c12p, deps, r0t = hbond
         used = [n for n, c in composition if c]
         d_types = sorted({molecules[n]["type"][h] for n in used for h, _, _ in molecules[n]["hbond"]["donors"]})
         a_types = sorted({molecules[n]["type"][o] for n in used for o, _, _ in molecules[n]["hbond"]["acceptors"]})
         if d_types and a_types:
-            hb_f, d_index, a_index = _hbond.make_force(settings, c6, c12, c6p, c12p, d_types, a_types)
+            hb_f, d_index, a_index = _hbond.make_force(settings, c6, c12, c6p, c12p, d_types, a_types, deps, r0t)
             hb_types = (d_index, a_index)
             hb_gap = max(settings.min_residue_separation, settings.nonlocal_separation)
             # the hydrogen-bond force now describes every donor-acceptor pair
@@ -439,6 +440,26 @@ def _composition(params, molecules):
     return list(molecules)
 
 
+def _hbond_learned_tables(params, settings, idx, remap):
+    """
+    Depth offsets and plateau distances of the learned hydrogen bonds (--hbond_learn), as
+    tables over the types used (donor x acceptor). Zero offset and settings.r0 when not learned.
+    """
+    n = len(idx)
+    deps = np.zeros((n, n))
+    r0t = np.full((n, n), float(settings.r0))
+    learned = params.attrs.get("hbond_learned")
+    if learned:
+        name_to_type = {str(name): k for k, name in enumerate(params.nonbonded.sb_types)}
+        for donor, acceptor, d_eps, r0 in json.loads(learned):
+            a, b = name_to_type.get(donor), name_to_type.get(acceptor)
+            if a in remap and b in remap:
+                deps[remap[a], remap[b]] = d_eps
+                if r0 is not None and np.isfinite(r0):
+                    r0t[remap[a], remap[b]] = r0
+    return deps, r0t
+
+
 def _spec_from_params(params, molecules):
     composition = _composition(params, molecules)
     used = [n for n, c in composition if c]
@@ -452,7 +473,8 @@ def _spec_from_params(params, molecules):
     hbond = None
     if settings is not None:
         p6_full, p12_full = params.nonbonded.prior_tables()
-        hbond = (settings, p6_full[np.ix_(idx, idx)], p12_full[np.ix_(idx, idx)])
+        deps, r0t = _hbond_learned_tables(params, settings, idx, remap)
+        hbond = (settings, p6_full[np.ix_(idx, idx)], p12_full[np.ix_(idx, idx)], deps, r0t)
     cmap_maps, cmap_res = {}, {}
     if params.cmap is not None:
         order = params.cmap.map_order()

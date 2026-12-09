@@ -98,7 +98,8 @@ _args_dict_shared = {
         "help": "Geometric backbone hydrogen bond (OpenMM output only). The backbone H-O, N-O, C-N, N-N and O-O "
         "prior becomes purely repulsive (c6 = 0) in every output, the GROMACS files included; mego_params.h5 "
         "gets an orientation-dependent N-H...O=C term in place of the H-O Lennard-Jones attraction. "
-        "In production, backbone H-O and N-O contacts 3 or more residues apart or between chains are not learned. "
+        "In production, backbone H-O and N-O contacts 3 or more residues apart or between chains are not learned "
+        "as Lennard-Jones (see --hbond_learn to learn the hydrogen bond itself). "
         "Requires --hbond_epsilon_local.",
     },
     "--hbond_epsilon_local": {
@@ -122,6 +123,23 @@ _args_dict_shared = {
         "default": 0.035,
         "type": float,
         "help": "Width (nm) of the Gaussian decay of the hydrogen bond beyond --hbond_r0.",
+    },
+    "--hbond_learn": {
+        "default": "none",
+        "type": str,
+        "choices": ["none", "energy", "energy_distance"],
+        "help": "Production with --hbond: learn the hydrogen bond per donor/acceptor pair from the backbone H-O "
+        "contacts that are otherwise not learned (same chain, 3 or more residues apart). 'energy': the depth "
+        "becomes eps_local/eps_nonlocal + hbond_epsilon_0 * x (x as for the Lennard-Jones contacts). "
+        "'energy_distance': also the plateau distance r0, scaled by d_MD/d_RC (or by a global factor for pairs "
+        "the reference does not form). 'none' (default): the hydrogen bond is not learned. OpenMM output only.",
+    },
+    "--hbond_epsilon_0": {
+        "default": None,
+        "type": float,
+        "help": "Largest energy (kJ/mol) added to or removed from a learned hydrogen bond with --hbond_learn "
+        "(a hydrogen bond is 50-100 times stronger than a Lennard-Jones contact). Default: the epsilon of the "
+        "input reference, as for the Lennard-Jones contacts.",
     },
     "--cmap_dir": {
         "default": None,
@@ -362,6 +380,12 @@ def validate_args(args):
                 raise ValueError(f"--{name} must be >= 0, got {value}")
         if args.hbond_r0 <= 0 or args.hbond_width <= 0:
             raise ValueError("--hbond_r0 and --hbond_width must be > 0")
+    if getattr(args, "hbond_learn", "none") not in ("none", "energy", "energy_distance"):
+        raise ValueError(f"--hbond_learn must be 'none', 'energy' or 'energy_distance', got {args.hbond_learn!r}")
+    if getattr(args, "hbond_learn", "none") != "none" and not getattr(args, "hbond", False):
+        raise ValueError("--hbond_learn requires --hbond")
+    if getattr(args, "hbond_epsilon_0", None) is not None and args.hbond_epsilon_0 < 0:
+        raise ValueError(f"--hbond_epsilon_0 must be >= 0, got {args.hbond_epsilon_0}")
 
     if args.symmetry_file and args.symmetry:
         raise ValueError("Both symmetry file and symmetry list provided. Please provide only one.")
