@@ -86,3 +86,20 @@ because the targets are much narrower than the unbiased sampling.
 - `build_cmap.py`: command line tool and fit.
 - `cmap_math.py`: histograms, OpenMM-exact map evaluation, constrained fit,
   geometry.
+
+## Lowering the alpha_R <-> PII/beta barrier (kinetics only)
+
+`lower_barriers.py` takes existing maps and lowers the free-energy ridge between alpha_R and
+PII/beta (psi ~ 30-100 deg) by a chosen `--delta`, keeping the helical-core population exactly
+and the ratios of the other basin interiors. The target is essentially empty on that ridge, so
+its height is set by the fit regularisation, not by data; it controls how fast single residues
+flip, not the helix thermodynamics. Expected speed-up of the flips: exp(delta/kT).
+
+```bash
+python tools/cmap_builder/lower_barriers.py --cmap-dir multi-ego-basic.ff/cmap \
+    --sim runs/ --delta 4.5 --out multi-ego-basic.ff/cmap_lowbarrier_4p5
+```
+
+Use the result with `--cmap_dir multi-ego-basic.ff/cmap_lowbarrier_4p5` when generating the
+model. Each output folder has a README with the barriers, populations and curvature per residue.
+Sets built on 2026-12-10: `cmap_lowbarrier_2p5`, `cmap_lowbarrier_4p5`, `cmap_lowbarrier_6p5`.
