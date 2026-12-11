@@ -180,7 +180,8 @@ def test_run_py_and_restart(models, tmp_path):
     assert header[:2] == ["step", "time_ps"] and "CMAP" in header and header[-1] == "potential"
     rows = np.loadtxt(prefix + "_energy.csv", delimiter=",", skiprows=1)
     assert rows.shape == (3, len(header))
-    np.testing.assert_allclose(rows[:, 2:-1].sum(axis=1), rows[:, -1], rtol=1e-8, atol=1e-6)
+    # the CSV has 6 decimals per term: the rounding of ~10 terms can add up to a few 1e-6
+    np.testing.assert_allclose(rows[:, 2:-1].sum(axis=1), rows[:, -1], rtol=1e-8, atol=1e-5)
     res = subprocess.run(
         base + ["--nsteps", "200", "--restart", prefix + ".chk", "--output", prefix], capture_output=True, text=True
     )

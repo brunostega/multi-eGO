@@ -415,7 +415,57 @@ PKL = "atdhisto.pkl"
 PKL_SB = "atdhisto.pkl"
 # R2_CORR_SB_= "scbk_correction_3res.csv" # Correction for sc-bkbn interactions # TODO merge the r2 in pkl file or viceversa
 # PKL_SB = None#"atdhisto_sb.pkl" 
-matrix = InteractionMatrix(pkl_file=PKL, emax = EMAX, c12_rep_df = _c12_df, pth=P_TH, pth_bkbn=P_TH_BKBN, show=SHOW, emax_bkbn=EMAX_BKBN, pth_sc_bkbn=P_TH_SC_BKBN, emax_sc_bkbn=EMAX_SC_BKBN, om_scaledown=OM_SCALEDOWN, pkl_file2=PKL_SB)#, r2_corr_sb=R2_CORR_SB_)
+# ---------------------------------------------------------------------------------------------------------------------
+# From mg-matrix-rules (C. Camilloni, 11 Dec 2026), openmm2 subset: the quantile normalisation of the matrix energies
+# and the side-chain H-bond pairs (as Lennard-Jones pairs). Not taken: the backbone H-bond pairs (H-O 3.45, N-O 1.725,
+# C-H 1.725; openmm2 has --hbond, and without it keeps the probability-derived backbone pairs), the Gly CA rules,
+# ATT_SIGMA "rrep" and EMAX_HB.
+#
+# Q_NORM: per-class normalisation of the probability -> epsilon map (InteractionMatrix q_norm). 0.95: the 95 % quantile
+# of log(p/P_TH) over the written attractive pairs of a class (PAIR_EPS pairs and H with non-acceptors excluded) maps to
+# EMAX and the top 5 % saturate there. With the old rule one sc-sc pair, SH-SH, set the scale; with 0.95 the attractive
+# sc-sc sum rises x1.25 (30.8 -> 38.4 kJ/mol over the 321 sc-sc pairs; mg-matrix-rules: x1.24).
+Q_NORM = 0.95
+# EMAX_SC_BKBN / EMAX_BKBN re-fitted for Q_NORM so that the written sc-bkbn and bkbn-bkbn energies stay as they were with
+# the old rule (least squares over the written pairs that are not side-chain H-bond pairs): 0.16 -> 0.143 and
+# 0.17 -> 0.153 (max deviation 0.006 sc-bkbn; bkbn-bkbn 0.017, all of it H-O, which with the old rule was the class
+# maximum and got EMAX_BKBN; with --hbond H-O and N-O are replaced by the directional term anyway), as mg-matrix-rules did
+# for its own classes (0.096 -> 0.084, 0.17 -> 0.125).
+EMAX_SC_BKBN = 0.143 * SCALE
+EMAX_BKBN = 0.153 * SCALE
+#
+# Side-chain H-bonds, Lennard-Jones pairs with their own epsilon and minimum (PAIR_EPS / PAIR_RMIN of InteractionMatrix).
+# They involve at least one side-chain atom, so --hbond (backbone N-H...O=C only, by backbone role) leaves them alone.
+# Values of mg-matrix-rules 20be39b0 (step-3 reduced set; the starting values 1.7 / 0.85 made IDPs too compact).
+# - backbone H and N with side-chain acceptors; minima from the modes of the matrix contact distributions
+SC_HB_ACCEPTORS_H = ("OA", "OS", "OM", "OAr")
+SC_HB_ACCEPTORS_N = ("OA", "OS", "OM")  # N-OAr: no H-bond peak
+EPS_SC_HB_H, RMIN_SC_HB_H = 0.5, 0.192
+EPS_SC_HB_N, RMIN_SC_HB_N = 0.25, 0.290
+# - heavy-atom side-chain donors with backbone O, and side chain-side chain donor-acceptor pairs, kept only where the
+#   matrix contact-distance KDE has an H-bond peak (mode <= 0.30 nm, >= 45 % of the density below 0.32 nm); r_min = mode
+SC_HB_BBO = {("O", "OA"): 0.272, ("O", "OAr"): 0.264, ("O", "NT"): 0.292, ("O", "NL"): 0.282, ("O", "NZ"): 0.287,
+             ("O", "NRd"): 0.287}
+SC_HB_SCSC = {("OA", "OA"): 0.272, ("OA", "OAr"): 0.269, ("OA", "OS"): 0.269, ("OA", "OM"): 0.262, ("OA", "NR"): 0.274,
+              ("OAr", "OAr"): 0.267, ("OAr", "OS"): 0.262, ("OAr", "OM"): 0.257, ("OAr", "NR"): 0.267,
+              ("NT", "OA"): 0.294, ("NT", "OS"): 0.292, ("NT", "OM"): 0.289,
+              ("NL", "OA"): 0.284, ("NL", "OS"): 0.282, ("NL", "OM"): 0.277,
+              ("NZ", "OA"): 0.292, ("NZ", "OS"): 0.287, ("NZ", "OM"): 0.284, ("NE", "OM"): 0.282,
+              ("NRd", "OA"): 0.289, ("NRd", "OAr"): 0.294, ("NRd", "OS"): 0.284, ("NRd", "OM"): 0.284, ("NR", "OM"): 0.272}
+EPS_SC_HB_BBO = 0.25
+EPS_SC_HB_SCSC = 0.25
+PAIR_EPS = {}
+PAIR_RMIN = {}
+PAIR_EPS.update({("H", t): EPS_SC_HB_H for t in SC_HB_ACCEPTORS_H})
+PAIR_EPS.update({("N", t): EPS_SC_HB_N for t in SC_HB_ACCEPTORS_N})
+PAIR_RMIN.update({("H", t): RMIN_SC_HB_H for t in SC_HB_ACCEPTORS_H})
+PAIR_RMIN.update({("N", t): RMIN_SC_HB_N for t in SC_HB_ACCEPTORS_N})
+PAIR_EPS.update({p: EPS_SC_HB_BBO for p in SC_HB_BBO})
+PAIR_EPS.update({p: EPS_SC_HB_SCSC for p in SC_HB_SCSC})
+PAIR_RMIN.update(SC_HB_BBO)
+PAIR_RMIN.update(SC_HB_SCSC)
+
+matrix = InteractionMatrix(pkl_file=PKL, emax = EMAX, c12_rep_df = _c12_df, pth=P_TH, pth_bkbn=P_TH_BKBN, show=SHOW, emax_bkbn=EMAX_BKBN, pth_sc_bkbn=P_TH_SC_BKBN, emax_sc_bkbn=EMAX_SC_BKBN, om_scaledown=OM_SCALEDOWN, pkl_file2=PKL_SB, pair_rmin=PAIR_RMIN, pair_eps=PAIR_EPS, q_norm=Q_NORM)#, r2_corr_sb=R2_CORR_SB_)
 special_non_local = matrix.special_nonlocal_dict
 
 # Verify that every attractive special interaction carries an epsilon at least
