@@ -27,10 +27,13 @@ REFERENCE = openmm.Platform.getPlatformByName("Reference")
 
 def generate(tmp, system, *extra):
     cmd = [sys.executable, os.path.join(ROOT, "multiego.py"), "--system", system, "--egos", "mg", "--no_header"]
-    cmd += ["--explicit_name", "t", "--inputs_dir", INPUTS, "--outputs_dir", str(tmp), "--backend", "both", *extra]
+    name = extra[extra.index("--explicit_name") + 1] if "--explicit_name" in extra else "t"
+    if "--explicit_name" not in extra:
+        extra = ("--explicit_name", "t", *extra)
+    cmd += ["--inputs_dir", INPUTS, "--outputs_dir", str(tmp), "--backend", "both", *extra]
     res = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
     assert res.returncode == 0, res.stdout[-2000:] + res.stderr[-2000:]
-    return os.path.join(str(tmp), system, "t_1")
+    return os.path.join(str(tmp), system, f"{name}_1")
 
 
 def boxed_gro(src, dst, box=6.0):
@@ -53,6 +56,11 @@ def models(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("gen")
     return {
         "ttr": (generate(tmp, "ttrref"), os.path.join(INPUTS, "ttrref", "ttr_mego.gro"), None),
+        "ttr_coil": (
+            generate(tmp, "ttrref", "--backbone", "coil", "--explicit_name", "c"),
+            os.path.join(INPUTS, "ttrref", "ttr_mego.gro"),
+            None,
+        ),
         "aladip_cmap": (
             generate(tmp, "aladip", "--backbone", "cmap"),
             boxed_gro(os.path.join(INPUTS, "aladip", "aladip_mego.gro"), str(tmp / "aladip.gro")),
@@ -68,7 +76,7 @@ def _energies_forces(system, positions):
     return e, ctx.getState(getForces=True).getForces(asNumpy=True)._value
 
 
-@pytest.mark.parametrize("name", ["ttr", "aladip_cmap"])
+@pytest.mark.parametrize("name", ["ttr", "ttr_coil", "aladip_cmap"])
 def test_paramfile_equals_gromacs_files(models, name):
     out, gro, cmap_dir = models[name]
     s_gmx, _, pos = load(os.path.join(out, "topol_mego.top"), gro, cmap_dir=cmap_dir)
@@ -86,11 +94,26 @@ def test_paramfile_equals_gromacs_files(models, name):
 
 def test_cmap_stored_only_with_backbone_cmap(models):
     p = paramfile.read(os.path.join(models["ttr"][0], paramfile.DEFAULT_FILENAME))
-    assert p.cmap is None and p.attrs["backbone"] == "gromos"
+    assert p.attrs["backbone"] == "gromos"
+    # --backbone gromos: no backbone map, only the C-terminal (phi, psiT) map of the uncapped C-terminus
+    assert p.cmap is not None and all(name.startswith("C-term:") for name in p.cmap.map_order())
     p = paramfile.read(os.path.join(models["aladip_cmap"][0], paramfile.DEFAULT_FILENAME))
     assert p.attrs["backbone"] == "cmap"
     assert p.cmap.map_order() == ["ALA"]  # only the maps the system uses
     assert len(p.cmap.residues["index"]) == 1 and not p.cmap.residues["mirrored"][0]
+
+
+def test_coil_cmaps_stored(models):
+    """--backbone coil: neighbour-dependent backbone maps and side-chain maps, also in the GROMACS files."""
+    out = models["ttr_coil"][0]
+    p = paramfile.read(os.path.join(out, paramfile.DEFAULT_FILENAME))
+    assert p.attrs["backbone"] == "coil"
+    names = p.cmap.map_order()
+    assert any(n.startswith("coil:") for n in names) and any(n.startswith("psi-chi1:") for n in names)
+    assert all(p.cmap.maps[n].shape == (24, 24) for n in names)
+    top = open(os.path.join(out, "topol_mego.top")).read()
+    assert '#include "coil_cmap.itp"' in top and "[ cmap ]" in top
+    assert len(p.cmap.residues["index"]) == top.split("[ cmap ]")[1].split("[")[0].count(" 1\n")
 
 
 def test_roundtrip(models, tmp_path):

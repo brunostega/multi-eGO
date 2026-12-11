@@ -380,6 +380,7 @@ def write_model(meGO_ensemble, nonbonded_model, meGO_LJ_14, parameters, stat_str
     )
     create_output_directories(parameters, output_dir)
     backend = getattr(parameters, "backend", "both")
+    backbone_terms = getattr(meGO_ensemble, "backbone_terms", None) or {}
 
     # OpenMM parameter file.  Written first: the GROMACS topology writer below
     # modifies the DataFrames it receives (it inserts a ";" comment column).
@@ -414,7 +415,14 @@ def write_model(meGO_ensemble, nonbonded_model, meGO_LJ_14, parameters, stat_str
             meGO_LJ_14,
             parameters,
             output_dir,
+            backbone_terms=backbone_terms,
         )
+        if any(d["types"] for d in backbone_terms.get("molecules", {}).values()):
+            from . import cmap
+
+            cmap.write_cmap_itp(
+                backbone_terms, f"{output_dir}/coil_cmap.itp", make_header(vars(parameters), not parameters.no_header)
+            )
         write_nonbonded(meGO_ensemble.topology_dataframe, nonbonded_model, parameters, output_dir)
     save_matrix_png(output_dir)
     write_output_readme(parameters, output_dir, stat_str)
@@ -651,6 +659,7 @@ def write_topology(
     meGO_LJ_14,
     parameters,
     output_folder,
+    backbone_terms=None,
 ):
     """
     Writes the topology output content into topol_mego.top
@@ -669,9 +678,14 @@ def write_topology(
         Contains the command-line parsed parameters
     output_folder : str
         Path to the ouput directory
+    backbone_terms : dict, optional
+        Output of ``cmap.build_backbone_terms``; when it holds CMAPs, ``coil_cmap.itp`` is included after
+        ``ffnonbonded.itp`` and a ``[ cmap ]`` section is written for each molecule.
     """
     write_header = not parameters.no_header
     molecule_footer = []
+    cmap_molecules = (backbone_terms or {}).get("molecules", {})
+    has_cmap = any(d["types"] for d in cmap_molecules.values())
     header = make_header(vars(parameters), write_header)
 
     with open(f"{output_folder}/topol_mego.top", "w") as file:
@@ -679,6 +693,8 @@ def write_topology(
 ; Include forcefield parameters
 #include "ffnonbonded.itp"
 """
+        if has_cmap:
+            header += '#include "coil_cmap.itp"\n'
 
         file.write(header)
         for molecule, bonded_interactions in bonded_interactions_dict.items():
@@ -712,6 +728,11 @@ def write_topology(
                     file.write(dataframe_to_write(interactions, float_format="%.6e"))
                 else:
                     file.write(dataframe_to_write(interactions))
+                file.write("\n\n")
+            cmap_rows = cmap_molecules.get(molecule, {}).get("cmap")
+            if cmap_rows is not None and not cmap_rows.empty:
+                file.write("[ cmap ]\n")
+                file.write(dataframe_to_write(cmap_rows))
                 file.write("\n\n")
             file.write("[ exclusions ]\n")
             file.write(dataframe_to_write(exclusions))

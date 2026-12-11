@@ -240,7 +240,7 @@ def test_shipped_maps_build_on_every_residue_name(tmp_path):
     rtp = os.path.join(os.path.dirname(FF_CMAP), "aminoacids.rtp")
     headers = [m.group(1) for m in re.finditer(r"^\[ (\S+) \]", open(rtp).read(), re.M)]
     names = [h for h in headers if re.fullmatch(r"D?[A-Z]{3}2?", h) and h not in ("ACE", "NME", "NH2")]
-    assert len(names) >= 40  # 20 amino acids, CYS2, and their D forms
+    assert len(names) >= 21  # 20 amino acids and CYS2 (the D forms were dropped from the rtp in Dec 2026)
     for name in names:
         top, system = build(tmp_path, [name], FF_CMAP)
         assert cmap_force(system).getNumTorsions() == 1, name

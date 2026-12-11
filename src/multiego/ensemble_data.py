@@ -95,7 +95,7 @@ def _build_bonded_interactions(topology, backbone="gromos"):
     bond_pairs = {}
     user_pairs = {}
 
-    if backbone not in ("gromos", "cmap"):
+    if backbone not in ("gromos", "cmap", "coil"):
         raise ValueError(f"unknown backbone treatment {backbone!r}")
     for molecule, topol in topology.molecules.items():
         dihedrals = topol[0].dihedrals
@@ -318,6 +318,7 @@ class MeGOEnsemble:
     train_matrix_tuples: list = field(default_factory=list)
     meGO_bonded_interactions: dict = field(default_factory=dict)
     bond_pairs: dict = field(default_factory=dict)
+    backbone_terms: dict = field(default_factory=dict)
     user_pairs: dict = field(default_factory=dict)
 
     @classmethod

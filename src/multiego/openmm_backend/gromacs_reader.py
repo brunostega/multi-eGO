@@ -66,6 +66,7 @@ class MoleculeType:
     impropers: list = field(default_factory=list)  # (i, j, k, l, xi0 [deg], k [kJ/mol/rad^2])
     pairs: list = field(default_factory=list)  # (i, j, c6, c12)
     exclusions: list = field(default_factory=list)  # (i, j), i < j
+    cmaps: list = field(default_factory=list)  # (i, j, k, l, m): torsions (i, j, k, l) and (j, k, l, m)
 
 
 @dataclass
@@ -76,6 +77,8 @@ class GromacsTopology:
     molecules: list  # [(moleculetype name, count)] in file order
     system_name: str = ""
     fudge_lj: float = 1.0
+    # (5 atom types) -> numpy (n1, n2) grid in kJ/mol, first index = first torsion, nodes from -180 deg
+    cmaptypes: dict = field(default_factory=dict)
 
     @property
     def n_atoms(self):
@@ -120,6 +123,7 @@ class _Reader:
         self.defaults_seen = False
         self.current = None  # current MoleculeType
         self.where = ""
+        self.cmaptypes = {}
 
     # ------------------------------------------------------------------ files
     def read_file(self, path):
@@ -128,10 +132,17 @@ class _Reader:
             raise TopologyError(f"{self.where}: included file not found: {path}")
         # Stack of (this block active, parent active, else seen)
         stack = []
+        pending = ""  # GROMACS line continuation ("\\" at the end of a line, e.g. [ cmaptypes ] grids)
         with open(path) as fh:
             for lineno, raw in enumerate(fh, start=1):
-                self.where = f"{path}:{lineno}"
+                if not pending:
+                    self.where = f"{path}:{lineno}"
                 line = raw.split(";", 1)[0].strip()
+                if line.endswith("\\"):
+                    pending += line[:-1] + " "
+                    continue
+                if pending:
+                    line, pending = (pending + line).strip(), ""
                 if not line:
                     continue
                 active = all(s[0] for s in stack)
@@ -144,6 +155,8 @@ class _Reader:
                     self._start_section(line)
                 else:
                     self._data_line(line.split())
+        if pending:
+            raise TopologyError(f"{path}: file ends with a line continuation")
         if stack:
             raise TopologyError(f"{path}: unterminated #ifdef/#ifndef")
 
@@ -178,8 +191,8 @@ class _Reader:
             raise TopologyError(f"{self.where}: unsupported preprocessor directive {key}")
 
     # --------------------------------------------------------------- sections
-    _MOLECULE_SECTIONS = {"atoms", "bonds", "angles", "dihedrals", "pairs", "exclusions"}
-    _GLOBAL_SECTIONS = {"defaults", "atomtypes", "nonbond_params", "moleculetype", "system", "molecules"}
+    _MOLECULE_SECTIONS = {"atoms", "bonds", "angles", "dihedrals", "pairs", "exclusions", "cmap"}
+    _GLOBAL_SECTIONS = {"defaults", "atomtypes", "nonbond_params", "cmaptypes", "moleculetype", "system", "molecules"}
 
     def _start_section(self, line):
         if not line.endswith("]"):
@@ -308,6 +321,24 @@ class _Reader:
             if i != j:
                 self.current.exclusions.append((min(i, j), max(i, j)))
 
+    def _s_cmaptypes(self, f):
+        import numpy as np
+
+        if len(f) < 8:
+            raise TopologyError(f"{self.where}: cmaptypes need 5 atom types, funct, nx, ny and the grid")
+        self._funct(f, 5, {1})
+        nx, ny = int(f[6]), int(f[7])
+        values = [float(x) for x in f[8:]]
+        if len(values) != nx * ny:
+            raise TopologyError(f"{self.where}: cmaptype grid has {len(values)} values, expected {nx * ny}")
+        self.cmaptypes[tuple(f[:5])] = np.array(values).reshape(nx, ny)
+
+    def _s_cmap(self, f):
+        if len(f) != 6:
+            raise TopologyError(f"{self.where}: cmap needs 5 atoms and funct (parameters come from [ cmaptypes ])")
+        self._funct(f, 5, {1})
+        self.current.cmaps.append(tuple(self._atom(x) for x in f[:5]))
+
     def _s_system(self, f):
         self.system_name = " ".join(f) if not self.system_name else self.system_name + " " + " ".join(f)
 
@@ -332,4 +363,5 @@ class _Reader:
             molecules=self.molecules,
             system_name=self.system_name,
             fudge_lj=self.fudge_lj,
+            cmaptypes=self.cmaptypes,
         )

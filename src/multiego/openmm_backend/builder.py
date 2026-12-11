@@ -309,6 +309,19 @@ def _spec_from_gromacs(top: GromacsTopology, cmap_dir):
         raise ValueError(f"non-zero charges are not supported (types {charged[:5]}...)")
     type_index, c6, c12 = lj_tables(top)
     cmaps, cmap_maps = _gromacs_cmaps(top, cmap_dir) if cmap_dir is not None else ({}, {})
+    # CMAPs written in the topology itself ([ cmap ] + [ cmaptypes ], e.g. --backbone coil and C-terminal maps)
+    for name, count in top.molecules:
+        mt = top.moleculetypes[name]
+        if not count or not mt.cmaps or any(e[0][0].startswith("top:") for e in cmaps.get(name, [])):
+            continue
+        for atoms in mt.cmaps:
+            types = tuple(mt.atoms[a].type for a in atoms)
+            if types not in top.cmaptypes:
+                raise ValueError(f"{name}: no [ cmaptypes ] entry for {' '.join(types)}")
+            key = "top:" + "|".join(types)
+            # [ cmaptypes ]: first index = first torsion; maps here: rows = second torsion
+            cmap_maps.setdefault(key, top.cmaptypes[types].T)
+            cmaps.setdefault(name, []).append(((key, False), atoms))
     deg = math.pi / 180.0
     molecules = {}
     for name, count in top.molecules:

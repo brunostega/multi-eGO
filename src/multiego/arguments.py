@@ -66,11 +66,16 @@ _args_dict_shared = {
     "--backbone": {
         "default": "gromos",
         "type": str,
-        "choices": ["gromos", "cmap"],
-        "help": "Backbone phi/psi potential. gromos: keep the GROMOS phi and psi proper dihedrals. "
-        "cmap: remove the phi (C-N-CA-C) and psi (N-CA-C-N) proper dihedrals of every residue that "
-        "receives a CMAP (all but the chain termini, which keep their GROMOS torsion); the phi/psi "
-        "potential is then provided by the CMAPs (OpenMM output), or absent in GROMACS.",
+        "choices": ["gromos", "cmap", "coil"],
+        "help": "Backbone phi/psi potential. multi-ego-basic.ff only has zero-strength placeholders (gd_cmap) on "
+        "the backbone phi/psi torsions; multi-eGO writes the potential. "
+        "gromos: the original GROMOS phi/psi cosines of multi-ego-basic.ff on every residue. "
+        "cmap: per-residue CMAPs from --cmap_dir (Choi & Pappu targets) on every residue with both neighbours "
+        "(OpenMM output only; absent in GROMACS). "
+        "coil: neighbour-dependent coil CMAP V(phi, psi | L, X, R) (NDRD library, data/coil_cmap_300K.npz), plus "
+        "the (psi, chi1) and (phi', chi1) side-chain CMAPs, in both outputs. "
+        "In all three modes uncapped chain termini get the terminal terms of data/terminal_300K.npz "
+        "(MEGO_NO_TERMINAL=1: old cosines).",
     },
     "--reweighting": {
         "default": "interpolate",
@@ -347,8 +352,8 @@ def validate_args(args):
 
     if getattr(args, "backend", "both") not in ("openmm", "gromacs", "both"):
         raise ValueError(f"--backend must be 'openmm', 'gromacs' or 'both', got {args.backend!r}")
-    if getattr(args, "backbone", "gromos") not in ("gromos", "cmap"):
-        raise ValueError(f"--backbone must be 'gromos' or 'cmap', got {args.backbone!r}")
+    if getattr(args, "backbone", "gromos") not in ("gromos", "cmap", "coil"):
+        raise ValueError(f"--backbone must be 'gromos', 'cmap' or 'coil', got {args.backbone!r}")
 
     if getattr(args, "learn_local_pairs", "no_phipsi") not in ("no_phipsi", "none", "all"):
         raise ValueError(f"--learn_local_pairs must be 'no_phipsi', 'none' or 'all', got {args.learn_local_pairs!r}")

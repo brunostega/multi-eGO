@@ -16,7 +16,7 @@ Layout (format version 5)
 
     /                         attrs: format_version, mego_version, egos, system,
                                      created, arguments (JSON of the CLI args),
-                                     nrexcl, backbone ("gromos" or "cmap"),
+                                     nrexcl, backbone ("gromos", "cmap" or "coil"),
                                      hbond (JSON of multiego.hbond.HBondSettings;
                                      only in models built with --hbond)
     /molecules/<name>/        one group per molecule type, attrs: order (int)
@@ -35,10 +35,18 @@ Layout (format version 5)
         improper_dihedrals    ai, aj, ak, al, theta0, k     harmonic, E = k/2 (xi-xi0)^2
         pairs                 ai, aj, c6, c12               E = c12/r^12 - c6/r^6 (no cut-off)
         exclusions            ai, aj                        explicit exclusions
-    /cmap/                    backbone CMAPs (models built with --backbone cmap)
-        maps/<RES>            float (S, S) energy in kJ/mol, rows = psi,
-                              columns = phi, node k at -180 + k*360/S degrees
-                              (the layout of multi-ego-basic.ff/cmap/*.cmap)
+    /cmap/                    CMAPs: per-residue backbone maps (--backbone cmap,
+                              named <RES>), and the maps of multiego.cmap
+                              (--backbone coil: "coil:L|X|R", "psi-chi1:X",
+                              "phi-chi1:X"; any mode: "C-term:X" on uncapped
+                              C-termini). Each entry is a 5-atom CMAP: torsions
+                              (c0,n,ca,c) and (n,ca,c,n1), which for a side-chain
+                              map are not phi/psi (e.g. G-CB-CA-C, CB-CA-C-N+1)
+        maps/<NAME>           float (S, S) energy in kJ/mol, rows = second
+                              torsion, columns = first torsion, node k at
+                              -180 + k*360/S degrees (the layout of
+                              multi-ego-basic.ff/cmap/*.cmap); S may differ
+                              between maps (72 per-residue, 24 coil)
         residues/molecule     str   one entry per residue with a CMAP:
         residues/index        int   molecule name, map (position in the sorted
         residues/mirrored     bool  map names), mirrored (D-residue: the map is
@@ -345,6 +353,75 @@ def cmap_from_directory(molecules, cmap_dir):
     return CmapParameters(maps, arrays)
 
 
+def _backbone_term_key(label):
+    """Map name of a ``cmap.build_backbone_terms`` entry from its label ``"<RES><num> <kind>"``."""
+    from multiego import cmap as _coil
+
+    res, kind = label.split(" ", 1)
+    resname = _coil._canonical(res.rstrip("0123456789"))
+    if "|" in kind:
+        return f"coil:{kind}"
+    return f"{kind}:{resname}"
+
+
+def cmap_from_backbone_terms(backbone_terms, molecules):
+    """
+    :class:`CmapParameters` of the CMAPs made by ``multiego.cmap.build_backbone_terms`` (``--backbone coil``: coil,
+    (psi, chi1) and (phi', chi1) maps; every mode: C-terminal (phi, psiT) maps), or None if there are none.
+
+    Those grids are in the GROMACS ``[ cmaptypes ]`` layout (first torsion = rows, from -180 deg); they are stored
+    transposed, in the layout of this file (rows = second torsion). The five atoms go to the c0, n, ca, c, n1 columns:
+    torsions (a1, a2, a3, a4) and (a2, a3, a4, a5), which for a backbone map are phi and psi.
+    """
+    maps = {}
+    columns = {k: [] for k in ("molecule", "index", "mirrored", "c0", "n", "ca", "c", "n1")}
+    keys = []
+    for molecule, data in (backbone_terms or {}).get("molecules", {}).items():
+        if molecule not in molecules or not data["types"]:
+            continue
+        rows = data["cmap"][["ai", "aj", "ak", "al", "am"]].astype(int).to_numpy() - 1
+        for (five, grid, label), atoms in zip(data["types"], rows):
+            key = _backbone_term_key(label)
+            grid = np.asarray(grid, dtype=float).T
+            if key in maps:
+                if not np.array_equal(maps[key], grid):
+                    raise ValueError(f"two different grids for the CMAP {key}")
+            else:
+                maps[key] = grid
+            keys.append(key)
+            columns["molecule"].append(molecule)
+            columns["mirrored"].append(False)
+            for column, atom in zip(("c0", "n", "ca", "c", "n1"), atoms):
+                columns[column].append(int(atom))
+    if not maps:
+        return None
+    order = {name: i for i, name in enumerate(sorted(maps))}
+    columns["index"] = [order[k] for k in keys]
+    dtypes = {"molecule": object, "mirrored": bool}
+    arrays = {k: np.array(v, dtype=dtypes.get(k, int)) for k, v in columns.items()}
+    return CmapParameters(maps, arrays)
+
+
+def merge_cmaps(a, b):
+    """One :class:`CmapParameters` with the maps and entries of both (either may be None); map names must differ."""
+    if a is None or b is None:
+        return a if b is None else b
+    clash = set(a.maps) & set(b.maps)
+    if clash:
+        raise ValueError(f"CMAP names used twice: {sorted(clash)}")
+    maps = {**a.maps, **b.maps}
+    order = {name: i for i, name in enumerate(sorted(maps))}
+    out = {}
+    for k in a.residues:
+        if k == "index":
+            continue
+        out[k] = np.concatenate([np.asarray(a.residues[k]), np.asarray(b.residues[k])])
+    names = [a.map_order()[i] for i in a.residues["index"]] + [b.map_order()[i] for i in b.residues["index"]]
+    out["index"] = np.array([order[n] for n in names], dtype=int)
+    out["molecule"] = out["molecule"].astype(object)
+    return CmapParameters(maps, out)
+
+
 def default_cmap_dir(parameters):
     """``--cmap_dir`` if given, else ``multi-ego-basic.ff/cmap`` of the multi-eGO installation."""
     import os
@@ -423,6 +500,12 @@ def from_generation(meGO_ensemble, nonbonded_model, meGO_LJ_14, parameters, attr
         cmap_dir = default_cmap_dir(parameters)
         cmap = cmap_from_directory(molecules, cmap_dir)
         file_attrs["cmap_source"] = cmap_dir
+    # coil / side-chain / terminal CMAPs of multiego.cmap.build_backbone_terms
+    terms = getattr(meGO_ensemble, "backbone_terms", None) or {}
+    extra = cmap_from_backbone_terms(terms, molecules)
+    if extra is not None:
+        cmap = merge_cmaps(cmap, extra)
+        file_attrs["cmap_library"] = str(terms.get("meta", ""))
     return MegoParameters(molecules, nonbonded, file_attrs, cmap)
 
 

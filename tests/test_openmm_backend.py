@@ -134,7 +134,8 @@ def test_reader_include_and_ifdef(tmp_path):
     "extra, message",
     [
         ("#define FOO 1\n", "#define"),
-        ("[ cmap ]\n 1 2 3 4 5 1\n", "unsupported section"),
+        ("[ settles ]\n 1 1 0.1 0.16\n", "unsupported section"),
+        ("[ cmap ]\n 1 2 3 4 5 1\n", "not in molecule"),
         ("[ angles ]\n 1 2 3 5 109.5 400.0 0.1 0.1\n", "function type 5"),
         ("[ dihedrals ]\n 1 2 3 4 3 1 2 3 4 5 6\n", "function type 3"),
         ("[ bonds ]\n 1 9 1 0.15 1000.0\n", "atom 9 not in molecule"),
