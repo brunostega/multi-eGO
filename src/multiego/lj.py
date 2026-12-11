@@ -131,7 +131,7 @@ def set_sig_epsilon(meGO_LJ, parameters):
     # p_MD-weighted attraction of the whole band (0, epsilon_min] (LJ is not used below epsilon_min).
     seen = p_md > md_th
     band = seen & (eps > 0) & (eps <= config.epsilon_min)
-    if band.any():
+    if False:#band.any():
         e_b = eps[band].to_numpy()
         w_b = p_md[band].to_numpy()
         order = np.argsort(-e_b)
