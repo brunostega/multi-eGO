@@ -397,11 +397,11 @@ except Exception:
 # Energies of atomtype interaction matrix
 SCALE = 1
 EMAX = 0.20 * SCALE
-EMAX_SC_BKBN = 0.16 * SCALE
-EMAX_BKBN = 0.17 * SCALE
+EMAX_SC_BKBN = 0.84 * SCALE
+EMAX_BKBN = 0.125 * SCALE
 # Threshold probability for contact matrix, they define the energy scaling and rep vs attraction atomtype itneraction
 P_TH = 0.54/2
-P_TH_SC_BKBN = 0.017
+P_TH_SC_BKBN = 0.018
 P_TH_BKBN = 0.4/2
 # OM atomtype scaling factor. Probability is reduced by a factor to account for the protonation simmetry-breaking that can be found in protein cores 
 OM_SCALEDOWN = 1
