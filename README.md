@@ -230,6 +230,8 @@ The reweighting rule can be tuned with two options, on the command line or in th
 - `scale: epsilon0` (default) adds `epsilon * ln(p_MD/P) / |ln p_floor|` to the prior epsilon; `scale: epsilon0_minus_min` uses `epsilon - epsilon_min` instead of `epsilon` (the previous rule).
 - `train_cap` (off by default) caps a learned epsilon at the energy its training probability alone would give (the previous rule).
 
+- `band_promotion` (off by default): learned contacts with `0 < epsilon <= epsilon_min` are not dropped; the strongest of them are set to `epsilon_min`, down to a threshold chosen so that the `p_MD`-weighted attraction of the whole band is kept (as on the openmm2 branch).
+
 `scale: epsilon0_minus_min` together with `train_cap` reproduces the previous rule.
 
 Output is written to `outputs/SYSTEM_NAME/production_#/`. Copy `ffnonbonded.itp` and `topol_mego.top` to your simulation directory as before, and run using `ff_aa.mdp` as the production mdp file.

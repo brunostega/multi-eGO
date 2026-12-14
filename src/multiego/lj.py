@@ -102,6 +102,12 @@ def set_sig_epsilon(meGO_LJ, parameters):
       eps_train <= epsilon_0, epsilon_0 remains the largest learned epsilon (a prior above
       epsilon_0 is never lowered by an enrichment).
     - Window: a prior-repulsive contact becomes attractive only for probability / P > exp(epsilon_min / s).
+    - Band promotion (band_promotion only): learned contacts with 0 < eps_lin <= epsilon_min (the band) are
+      sorted by eps_lin; those with eps_lin >= eps_t become attractive with epsilon_min, the others keep
+      cases 2-4. eps_t is the largest value for which the promoted p_MD-weighted energy,
+      sum p_MD * epsilon_min, reaches the p_MD-weighted energy of the whole band, sum p_MD * eps_lin
+      (as on the openmm2 branch). LJ is not used below epsilon_min, so the band's attraction is kept by
+      promoting its strongest contacts instead of being dropped.
     - Limit: E -> 0 gives s -> 0 and every contact returns to its prior (epsilon_0 -> 0 for the default
       scale, epsilon_0 -> epsilon_min for epsilon0_minus_min).
 
@@ -113,8 +119,9 @@ def set_sig_epsilon(meGO_LJ, parameters):
         DataFrame with probability, rc_probability, md_threshold, p_floor, epsilon_0,
         epsilon_prior, sigma_prior, distance, rc_distance and rep.
     parameters : argparse.Namespace
-        Parsed arguments: ``scale`` ("epsilon0" or "epsilon0_minus_min", default "epsilon0") and
-        ``train_cap`` (default False); ``epsilon_min`` is read from ``config``.
+        Parsed arguments: ``scale`` ("epsilon0" or "epsilon0_minus_min", default "epsilon0"),
+        ``train_cap`` (default False) and ``band_promotion`` (default False); ``epsilon_min`` is read
+        from ``config``.
 
     Returns
     -------
@@ -146,6 +153,24 @@ def set_sig_epsilon(meGO_LJ, parameters):
     with np.errstate(divide="ignore", invalid="ignore"):
         log_ratio = np.log(meGO_LJ["probability"] / P)
     eps_lin = eps_p + s * log_ratio
+
+    # band (0, epsilon_min]: promote the strongest contacts to epsilon_min, keeping the p_MD-weighted
+    # attraction of the whole band (LJ is not used below epsilon_min)
+    if getattr(parameters, "band_promotion", False):
+        band = above_md & (eps_lin > 0) & (eps_lin <= eps_min)
+        if band.any():
+            e_b = eps_lin[band].to_numpy()
+            w_b = meGO_LJ.loc[band, "probability"].to_numpy()
+            order = np.argsort(-e_b)
+            cum = np.cumsum(w_b[order] * eps_min)
+            k = min(np.searchsorted(cum, (w_b * e_b).sum()), len(e_b) - 1)
+            eps_t = e_b[order][k]
+            promote = band & (eps_lin >= eps_t)
+            eps_lin = eps_lin.where(~promote, eps_min * (1 + 1e-9))  # just above epsilon_min -> attractive
+            _term.note(
+                f"band (0, epsilon_min]: eps_t = {eps_t:.4f}, {int(promote.sum())} of {int(band.sum())} promoted"
+            )
+
     # absolute (training-only) energy on the same scale: epsilon_min at p_floor, eps_top at probability 1
     with np.errstate(divide="ignore"):
         eps_train = eps_top + s * np.log(meGO_LJ["probability"])

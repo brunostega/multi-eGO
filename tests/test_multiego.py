@@ -411,6 +411,70 @@ class TestReweightingScale:
             self._run(_make_args(scale="bogus"))
 
 
+class TestBandPromotion:
+    """band_promotion: contacts with 0 < eps_lin <= epsilon_min promoted to epsilon_min down to eps_t."""
+
+    EPS_MIN = 0.07
+
+    @pytest.fixture(autouse=True)
+    def load_module(self, stub_deps):
+        from multiego.lj import set_sig_epsilon
+
+        self.set_sig_epsilon = set_sig_epsilon
+
+    def _rows(self, targets, weights, fl=1e-3, e0=0.3):
+        """Prior-repulsive rows with eps_lin = targets (scale epsilon0) and p_MD = weights."""
+        s = e0 / abs(np.log(fl))
+        rows = []
+        for e, w in zip(targets, weights):
+            r = _lj_row(
+                probability=w,
+                rc_probability=w * np.exp(-e / s),
+                md_threshold=fl,
+                p_floor=fl,
+                epsilon_prior=-2e-6,
+                epsilon_0=e0,
+            )
+            rows.append(r)
+        return pd.concat(rows, ignore_index=True)
+
+    def _expected(self, targets, weights):
+        e, w = np.array(targets), np.array(weights)
+        order = np.argsort(-e)
+        k = min(np.searchsorted(np.cumsum(w[order] * self.EPS_MIN), (w * e).sum()), len(e) - 1)
+        return e >= e[order][k]
+
+    def test_off_by_default(self):
+        res = self.set_sig_epsilon(self._rows([0.06, 0.04, 0.02], [0.3, 0.3, 0.3]), _make_args())
+        assert (res["learned"] == 0).all()
+
+    def test_promotion_matches_threshold_and_keeps_weighted_energy(self):
+        targets, weights = [0.065, 0.05, 0.03, 0.02, 0.01], [0.4, 0.3, 0.5, 0.2, 0.6]
+        res = self.set_sig_epsilon(self._rows(targets, weights), _make_args(band_promotion=True))
+        promoted = (res["learned"] == 1).to_numpy()
+        assert (promoted == self._expected(targets, weights)).all()
+        assert np.allclose(res.loc[promoted, "epsilon"], self.EPS_MIN, rtol=1e-6)
+        w, e = np.array(weights), np.array(targets)
+        # promoted weighted energy reaches the band's, and dropping the last promoted pair would fall short
+        assert (w[promoted] * self.EPS_MIN).sum() >= (w * e).sum() - 1e-12
+
+    def test_attractive_and_walls_unaffected(self):
+        """Pairs above epsilon_min and depleted pairs are treated as without the flag."""
+        fl, e0 = 1e-3, 0.3
+        rows = pd.concat(
+            [
+                _lj_row(probability=0.5, rc_probability=0.001, md_threshold=fl, p_floor=fl, epsilon_0=e0),
+                _lj_row(
+                    probability=0.002, rc_probability=0.5, md_threshold=fl, p_floor=fl, epsilon_prior=0.1, epsilon_0=e0
+                ),
+            ],
+            ignore_index=True,
+        )
+        a = self.set_sig_epsilon(rows.copy(), _make_args())
+        b = self.set_sig_epsilon(rows.copy(), _make_args(band_promotion=True))
+        assert np.allclose(a["epsilon"].to_numpy(), b["epsilon"].to_numpy())
+
+
 class TestInitializeMolecularContacts:
 
     @pytest.fixture(autouse=True)

@@ -71,6 +71,13 @@ _args_dict_shared = {
         "epsilon_min + E + s * ln(p_MD) (E the energy scale, s = E / |ln p_floor|), unless the prior is "
         "already above it. Off by default.",
     },
+    "--band_promotion": {
+        "default": False,
+        "action": "store_true",
+        "help": "Promote learned contacts with 0 < epsilon <= epsilon_min to epsilon_min instead of leaving them "
+        "at the prior (or the bare wall): those above a threshold eps_t are promoted, with eps_t chosen so that "
+        "the p_MD-weighted attraction of the whole band is kept. Off by default.",
+    },
     "--no_coil_cmap": {
         "default": False,
         "action": "store_true",
