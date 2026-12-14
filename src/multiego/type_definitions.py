@@ -225,6 +225,11 @@ atom_type_combinations = [
     # Tuple of atom type combinations for LJ14 pairs
     ("backbone_nitrogen", "sidechain_cb", None, 5.0e-7, -1),
     ("first_backbone_nitrogen", "backbone_nitrogen", None, 4.0e-6, 1),
+    # softer 1-5 backbone repulsions than the generic nonlocal c12: c12/r^12 = kT(300 K) at the 10th percentile of
+    # the crystal-helix distance. O(i)-C(i+1) 0.288 nm (n->pi* contact, median 0.300; generic O-C c12 2.064e-6 puts
+    # kT at 0.311 nm and stretches N(i+3)..O(i)); C(i)-N(i+2) 0.320 nm (median 0.330; generic N-C c12 3.421e-6)
+    ("backbone_oxygen", "backbone_carbonyl", None, 8.12e-7, 1),
+    ("backbone_carbonyl", "backbone_nitrogen", None, 2.88e-6, 2),
 ]
 
 # Special non-local interactions different from basic mg combination rules
@@ -397,14 +402,95 @@ except Exception:
 # Energies of atomtype interaction matrix
 SCALE = 1
 EMAX = 0.20 * SCALE
-EMAX_SC_BKBN = 0.84 * SCALE
+# EMAX_SC_BKBN x0.6 (0.16 -> 0.096) with the Gly CA rule below ("gg06", 4 Dec 2026): IDP Rg of CTD2, SH4UD, hNL3cyt,
+# A1, M10R within 10 % of SAXS (RMS 6.7 %; defaults without it: LR estimate RMS 14 %, A1 family -13 to -27 %)
+# 11 Dec 2026 (Q_NORM below): with the old rule the sc-bkbn and bkbn-bkbn classes were normalised by a pair that
+# PAIR_EPS overrides (CH-CAH2, H-O), so their written pairs peaked at 0.087 and 0.126, never at EMAX. With Q_NORM the
+# scales are set to the values that keep those energies (least squares over the written pairs, max deviation 0.0013
+# sc-bkbn, 0.0007 bkbn-bkbn): EMAX_SC_BKBN 0.096 -> 0.084, EMAX_BKBN 0.17 -> 0.125.
+EMAX_SC_BKBN = 0.084 * SCALE
 EMAX_BKBN = 0.125 * SCALE
+# Q_NORM: per-class normalisation of the probability -> epsilon map (InteractionMatrix q_norm). 0.95: the 95 % quantile of
+# log(p/P_TH) over the written attractive pairs of a class (PAIR_EPS pairs and H with non-acceptors excluded) maps to
+# EMAX and the top 5 % saturate there. With the old rule (None) one sc-sc pair, SH-SH (p 3.84; next OM-NZ 2.51), set the
+# scale and the sc-sc median was 0.092; with 0.95, 15 sc-sc pairs reach EMAX and the attractive sc-sc sum rises x1.24.
+# Reweighting of the h013h IDP runs (matrix_rules/qnorm): Rg RMS 10.1 -> 8.0 %, MSD +4.7 -> -0.4 %; AAXAA f_h +0.001..+0.006.
+Q_NORM = 0.95
 # Threshold probability for contact matrix, they define the energy scaling and rep vs attraction atomtype itneraction
+# P_TH 0.54/2 (was 0.55/2): retuned upstream (ATDhisto cb3a5f5c/da09043e) with the OAr/NRd/CH2t/CR matrix update
 P_TH = 0.54/2
+# P_TH_SC_BKBN: the 0.0125 IDP-Rg fit (30 Nov 2026; SAXS Rg of 16 IDPs + 3 A1 variants, RMS 6.1%, Gly CA (CAH2)
+# counted as backbone) was made with sc-bkbn probabilities = p_density_allpdbs. The ATDhisto matrix update (Dec 2026)
+# takes them from the per-PDB density instead (~1.46x higher, geo-mean): 0.018 keeps the total attractive sc-bkbn
+# energy of the 0.0125 fit (12.36 vs 12.38) -- iso-energy rescale, Rg not yet re-checked. Upstream ATDhisto uses 0.017
+# (CAH2 not backbone).
 P_TH_SC_BKBN = 0.018
 P_TH_BKBN = 0.4/2
 # OM atomtype scaling factor. Probability is reduced by a factor to account for the protonation simmetry-breaking that can be found in protein cores 
 OM_SCALEDOWN = 1
+# sigma of attractive pairs: "exp_aver" (rmin = soft-min of the contact histogram, ~5th percentile)
+# or "rrep" (sigma = c12_rep^(1/12) from the repulsive table, rmin at the contact peak)
+ATT_SIGMA = "rrep"
+# separate energy scale of the attractive H-acceptor pairs (H with O, OA, OM, OS); None = part of their class
+EMAX_HB = None
+# per atomtype-pair overrides: PAIR_RMIN {(atp1, atp2): rmin nm} for attractive pairs (instead of ATT_SIGMA),
+# PAIR_EPS {(atp1, atp2): epsilon} (positive = attractive) instead of the probability-derived energy
+# Defaults (27 Nov 2026):
+# - backbone H-bond made mildly directional by splitting it over H-O, N-O and C-H (minima from crystal H-bonds:
+#   H..O 0.20, N..O 0.293 (rrep), C..H 0.31 nm); H-O : N-O : C-H = 2 : 1 : 1, scale (x0.90) tuned to ~20% DSSP helix
+#   of Ac-(AAQAA)3-NH2 at 303 K with the coil CMAP refitted on this prior (refit whenever these values change)
+# - CA-CA minimum 0.47 nm (crystal nonlocal CA-CA peak ~0.465; rrep 0.515 put antiparallel non-H-bonded pairs on the wall)
+# - CA-CB(Val/Ile, CH1b) attractive like CA-CB(Thr) (contact probability 0.009 fell just below P_TH_SC_BKBN)
+# - 5 Dec 2026: H-bond minimum moved toward the crystal beta geometry (H..O 0.195 / N..O 0.292 in sheets, 0.207 / 0.298
+#   in helices): H-O 0.190, N-O 0.285, C-H 0.30 nm (combined minimum H..O 0.190).  MD H-bond geometry follows (GB1 cross-strand
+#   H..O mode 0.204 -> 0.196), dipeptide 3J unchanged, Ala Lifson-Roig v 0.074 -> 0.062; no measurable beta stabilisation.
+#   Coil CMAP = boxRJM library (AAQAA/exp_benchmarks/local_fix/ashape): alpha-R shape kept, dipeptide 3J held, guest ddG
+#   calibrated in MD (AAXAA ddG RMSD 0.08 kcal/mol vs Moreau).
+PAIR_RMIN = {("H", "O"): 0.190, ("N", "O"): 0.285, ("C", "H"): 0.30, ("CAH", "CAH"): 0.47}
+# - 2 Dec 2026: H-bond scale x1.5 (H-O 3.0, N-O 1.5, C-H 1.5) with the low-nucleation coil CMAP (theta-0.3 J max-ent
+#   reweighting, alpha-L kept): Lifson-Roig v_A 0.111 -> 0.076 at unchanged w_A, 1J(N,Ca) MSD -0.80 -> -0.14 Hz,
+#   beta hairpins / sheets stable to higher temperature (GB1 native state to ~200 K vs ~150 K)
+# - 9 Dec 2026 (rebuilt coil CMAP h013h, cmap_rebuild): backbone H-bond x1.15 (H-O 3.45, N-O 1.725, C-H 1.725); with h013h
+#   AAXAA vs Moreau RMSD 0.11 kcal/mol (no Pro), A15 f_h 0.25 at 303 K, GB1 hairpin native to ~225 K
+PAIR_EPS = {("H", "O"): 3.45, ("N", "O"): 1.725, ("C", "H"): 1.725, ("CAH", "CH1b"): 0.095}
+# - 4 Dec 2026 ("gg06"): Gly CA (CAH2) repulsive to every side-chain type and to itself (Gly-rich IDPs over-collapsed)
+GLY_CA_REPULSIVE = ("CH", "CH1", "CH1b", "CH1t", "CH2", "CH2b", "CH2r", "CH2t", "CH3", "CH3b", "CH3t", "CR", "CS", "CZ",
+                    "NE", "NL", "NR", "NRd", "NT", "NZ", "OA", "OAr", "OM", "OS", "SH", "SM", "CAH2")
+PAIR_EPS.update({("CAH2", t): -1.0 for t in GLY_CA_REPULSIVE})
+# - 11 Dec 2026: side chain-backbone H-bond. Backbone H and N with the side-chain acceptors get their own term, weaker
+#   than the backbone one and with its own minima (before: ordinary probability-derived sc-bkbn pairs, eps 0.075-0.086).
+#   Minima from the modes of the contact distributions of the matrix data: H..O 0.189 (OS, OM) - 0.204 (OA), N..O
+#   0.287 (OM) - 0.304 (OA). H : N = 2 : 1 as in the backbone H-bond; no C-H component (the carbons bonded to the side-chain
+#   acceptors, CS / CH2t / CH1t / CR, are shared with non-acceptor atoms). N-OAr left out: its N..O distribution has no
+#   H-bond peak (mode 0.382 nm). Starting values, to be optimised.
+SC_HB_ACCEPTORS_H = ("OA", "OS", "OM", "OAr")
+SC_HB_ACCEPTORS_N = ("OA", "OS", "OM")
+EPS_SC_HB_H, RMIN_SC_HB_H = 0.5, 0.192  # step 3 reduced (was 1.7)
+EPS_SC_HB_N, RMIN_SC_HB_N = 0.25, 0.290  # step 3 reduced (was 0.85)
+PAIR_EPS.update({("H", t): EPS_SC_HB_H for t in SC_HB_ACCEPTORS_H})
+PAIR_EPS.update({("N", t): EPS_SC_HB_N for t in SC_HB_ACCEPTORS_N})
+PAIR_RMIN.update({("H", t): RMIN_SC_HB_H for t in SC_HB_ACCEPTORS_H})
+PAIR_RMIN.update({("N", t): RMIN_SC_HB_N for t in SC_HB_ACCEPTORS_N})
+# - 11 Dec 2026: heavy-atom side-chain H-bonds (no side-chain H in the model). Pairs = donor x acceptor chemistry (donors
+#   OA OAr NT NL NZ NE NRd NR, acceptors OA OAr OS OM NR and backbone O) kept only where the contact-distance KDE of the
+#   matrix data has an H-bond peak (mode <= 0.30 nm, >= 45 % of the density below 0.32 nm); r_min = that mode (nm).
+#   Left out (no peak): OAr accepting from N donors (NT/NL/NZ/NE-OAr, modes 0.35-0.38), NE with OA/OAr/OS, N donors with NR,
+#   NR-OS, NR-NR, O-NE, O-NR. One eps per class, starting values to be optimised.
+#   (matrix_rules/hb_pairs_data.txt, matrix_rules/PLAN.md)
+SC_HB_BBO = {("O", "OA"): 0.272, ("O", "OAr"): 0.264, ("O", "NT"): 0.292, ("O", "NL"): 0.282, ("O", "NZ"): 0.287,
+             ("O", "NRd"): 0.287}
+SC_HB_SCSC = {("OA", "OA"): 0.272, ("OA", "OAr"): 0.269, ("OA", "OS"): 0.269, ("OA", "OM"): 0.262, ("OA", "NR"): 0.274,
+              ("OAr", "OAr"): 0.267, ("OAr", "OS"): 0.262, ("OAr", "OM"): 0.257, ("OAr", "NR"): 0.267,
+              ("NT", "OA"): 0.294, ("NT", "OS"): 0.292, ("NT", "OM"): 0.289,
+              ("NL", "OA"): 0.284, ("NL", "OS"): 0.282, ("NL", "OM"): 0.277,
+              ("NZ", "OA"): 0.292, ("NZ", "OS"): 0.287, ("NZ", "OM"): 0.284, ("NE", "OM"): 0.282,
+              ("NRd", "OA"): 0.289, ("NRd", "OAr"): 0.294, ("NRd", "OS"): 0.284, ("NRd", "OM"): 0.284, ("NR", "OM"): 0.272}
+EPS_SC_HB_BBO = 0.25  # step 3 reduced (was 0.85)
+EPS_SC_HB_SCSC = 0.25  # step 3 reduced (was 0.85)
+PAIR_EPS.update({p: EPS_SC_HB_BBO for p in SC_HB_BBO})
+PAIR_EPS.update({p: EPS_SC_HB_SCSC for p in SC_HB_SCSC})
+PAIR_RMIN.update(SC_HB_BBO)
+PAIR_RMIN.update(SC_HB_SCSC)
 
 SHOW = False
 
@@ -415,57 +501,7 @@ PKL = "atdhisto.pkl"
 PKL_SB = "atdhisto.pkl"
 # R2_CORR_SB_= "scbk_correction_3res.csv" # Correction for sc-bkbn interactions # TODO merge the r2 in pkl file or viceversa
 # PKL_SB = None#"atdhisto_sb.pkl" 
-# ---------------------------------------------------------------------------------------------------------------------
-# From mg-matrix-rules (C. Camilloni, 11 Dec 2026), openmm2 subset: the quantile normalisation of the matrix energies
-# and the side-chain H-bond pairs (as Lennard-Jones pairs). Not taken: the backbone H-bond pairs (H-O 3.45, N-O 1.725,
-# C-H 1.725; openmm2 has --hbond, and without it keeps the probability-derived backbone pairs), the Gly CA rules,
-# ATT_SIGMA "rrep" and EMAX_HB.
-#
-# Q_NORM: per-class normalisation of the probability -> epsilon map (InteractionMatrix q_norm). 0.95: the 95 % quantile
-# of log(p/P_TH) over the written attractive pairs of a class (PAIR_EPS pairs and H with non-acceptors excluded) maps to
-# EMAX and the top 5 % saturate there. With the old rule one sc-sc pair, SH-SH, set the scale; with 0.95 the attractive
-# sc-sc sum rises x1.25 (30.8 -> 38.4 kJ/mol over the 321 sc-sc pairs; mg-matrix-rules: x1.24).
-Q_NORM = 0.95
-# EMAX_SC_BKBN / EMAX_BKBN re-fitted for Q_NORM so that the written sc-bkbn and bkbn-bkbn energies stay as they were with
-# the old rule (least squares over the written pairs that are not side-chain H-bond pairs): 0.16 -> 0.143 and
-# 0.17 -> 0.153 (max deviation 0.006 sc-bkbn; bkbn-bkbn 0.017, all of it H-O, which with the old rule was the class
-# maximum and got EMAX_BKBN; with --hbond H-O and N-O are replaced by the directional term anyway), as mg-matrix-rules did
-# for its own classes (0.096 -> 0.084, 0.17 -> 0.125).
-EMAX_SC_BKBN = 0.143 * SCALE
-EMAX_BKBN = 0.153 * SCALE
-#
-# Side-chain H-bonds, Lennard-Jones pairs with their own epsilon and minimum (PAIR_EPS / PAIR_RMIN of InteractionMatrix).
-# They involve at least one side-chain atom, so --hbond (backbone N-H...O=C only, by backbone role) leaves them alone.
-# Values of mg-matrix-rules 20be39b0 (step-3 reduced set; the starting values 1.7 / 0.85 made IDPs too compact).
-# - backbone H and N with side-chain acceptors; minima from the modes of the matrix contact distributions
-SC_HB_ACCEPTORS_H = ("OA", "OS", "OM", "OAr")
-SC_HB_ACCEPTORS_N = ("OA", "OS", "OM")  # N-OAr: no H-bond peak
-EPS_SC_HB_H, RMIN_SC_HB_H = 0.5, 0.192
-EPS_SC_HB_N, RMIN_SC_HB_N = 0.25, 0.290
-# - heavy-atom side-chain donors with backbone O, and side chain-side chain donor-acceptor pairs, kept only where the
-#   matrix contact-distance KDE has an H-bond peak (mode <= 0.30 nm, >= 45 % of the density below 0.32 nm); r_min = mode
-SC_HB_BBO = {("O", "OA"): 0.272, ("O", "OAr"): 0.264, ("O", "NT"): 0.292, ("O", "NL"): 0.282, ("O", "NZ"): 0.287,
-             ("O", "NRd"): 0.287}
-SC_HB_SCSC = {("OA", "OA"): 0.272, ("OA", "OAr"): 0.269, ("OA", "OS"): 0.269, ("OA", "OM"): 0.262, ("OA", "NR"): 0.274,
-              ("OAr", "OAr"): 0.267, ("OAr", "OS"): 0.262, ("OAr", "OM"): 0.257, ("OAr", "NR"): 0.267,
-              ("NT", "OA"): 0.294, ("NT", "OS"): 0.292, ("NT", "OM"): 0.289,
-              ("NL", "OA"): 0.284, ("NL", "OS"): 0.282, ("NL", "OM"): 0.277,
-              ("NZ", "OA"): 0.292, ("NZ", "OS"): 0.287, ("NZ", "OM"): 0.284, ("NE", "OM"): 0.282,
-              ("NRd", "OA"): 0.289, ("NRd", "OAr"): 0.294, ("NRd", "OS"): 0.284, ("NRd", "OM"): 0.284, ("NR", "OM"): 0.272}
-EPS_SC_HB_BBO = 0.25
-EPS_SC_HB_SCSC = 0.25
-PAIR_EPS = {}
-PAIR_RMIN = {}
-PAIR_EPS.update({("H", t): EPS_SC_HB_H for t in SC_HB_ACCEPTORS_H})
-PAIR_EPS.update({("N", t): EPS_SC_HB_N for t in SC_HB_ACCEPTORS_N})
-PAIR_RMIN.update({("H", t): RMIN_SC_HB_H for t in SC_HB_ACCEPTORS_H})
-PAIR_RMIN.update({("N", t): RMIN_SC_HB_N for t in SC_HB_ACCEPTORS_N})
-PAIR_EPS.update({p: EPS_SC_HB_BBO for p in SC_HB_BBO})
-PAIR_EPS.update({p: EPS_SC_HB_SCSC for p in SC_HB_SCSC})
-PAIR_RMIN.update(SC_HB_BBO)
-PAIR_RMIN.update(SC_HB_SCSC)
-
-matrix = InteractionMatrix(pkl_file=PKL, emax = EMAX, c12_rep_df = _c12_df, pth=P_TH, pth_bkbn=P_TH_BKBN, show=SHOW, emax_bkbn=EMAX_BKBN, pth_sc_bkbn=P_TH_SC_BKBN, emax_sc_bkbn=EMAX_SC_BKBN, om_scaledown=OM_SCALEDOWN, pkl_file2=PKL_SB, pair_rmin=PAIR_RMIN, pair_eps=PAIR_EPS, q_norm=Q_NORM)#, r2_corr_sb=R2_CORR_SB_)
+matrix = InteractionMatrix(pkl_file=PKL, emax = EMAX, c12_rep_df = _c12_df, pth=P_TH, pth_bkbn=P_TH_BKBN, show=SHOW, emax_bkbn=EMAX_BKBN, pth_sc_bkbn=P_TH_SC_BKBN, emax_sc_bkbn=EMAX_SC_BKBN, om_scaledown=OM_SCALEDOWN, pkl_file2=PKL_SB, att_sigma=ATT_SIGMA, emax_hb=EMAX_HB, pair_rmin=PAIR_RMIN, pair_eps=PAIR_EPS, q_norm=Q_NORM)#, r2_corr_sb=R2_CORR_SB_)
 special_non_local = matrix.special_nonlocal_dict
 
 # Verify that every attractive special interaction carries an epsilon at least

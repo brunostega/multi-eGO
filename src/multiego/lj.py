@@ -531,6 +531,23 @@ def _annotate_training_chunk(meGO_ensemble, train_dataset, all_bd, rule_tables, 
         type_aj.map(code).fillna(unknown).to_numpy(dtype=np.intp),
     ]
 
+    # Local protein rules (type_definitions.atom_type_combinations) replace the type-table c12 for
+    # specific same-chain pairs. make_mat uses them for the intramolecular cutoffs and pairs.py writes
+    # them as pairs, so rep must follow them too. Pairs at <= 3 bonds were already removed above; this
+    # matters for the 1-5 backbone rules, e.g. O(i)-C(i+1) and C(i)-N(i+2) (from mg-matrix-rules ca9410dc).
+    pairs14 = bonded.generate_14_data(meGO_ensemble)
+    if not pairs14.empty:
+        mol_names = pairs14["molecule_name_ai"].astype(str).str.split("_", n=1).str[1]
+        pairs14 = pairs14.loc[mol_names.map(meGO_ensemble.molecule_type_dict).eq("protein").to_numpy()]
+    if not pairs14.empty:
+        # later rules override earlier ones for the same pair, as in make_mat.generate_c12_values
+        local_c12 = pairs14.assign(ai=pairs14["ai"].astype(str), aj=pairs14["aj"].astype(str))
+        local_c12 = local_c12.drop_duplicates(subset=["ai", "aj"], keep="last").set_index(["ai", "aj"])["c12"]
+        key = pd.MultiIndex.from_arrays([train_dataset["ai"].astype(str), train_dataset["aj"].astype(str)])
+        local_rep = local_c12.reindex(key).to_numpy(dtype=float)
+        is_local = train_dataset["same_chain"].fillna(False).astype(bool).to_numpy() & ~np.isnan(local_rep)
+        train_dataset["rep"] = np.where(is_local, local_rep, train_dataset["rep"].to_numpy(dtype=float))
+
     # default (mg) sigma
     pairwise_mg_sigma = (
         train_dataset["ai"].map(meGO_ensemble.sbtype_mg_c12_dict)
@@ -598,6 +615,8 @@ def _annotate_training_chunk(meGO_ensemble, train_dataset, all_bd, rule_tables, 
         is_bb = ~np.isnan(bb_c12)
         mg_epsilon = np.where(is_bb, -bb_c12, mg_epsilon)
         mg_sigma = np.where(is_bb, bb_c12 ** (1 / 12) / 2 ** (1 / 6), mg_sigma)
+        # c12 = 0 (hbond.NO_INTERACTION_BACKBONE_PAIRS, backbone C-H): no interaction, not learned (dropped below)
+        mg_sigma = np.where(is_bb & (bb_c12 == 0), np.nan, mg_sigma)
 
     train_dataset["rep"] = rep
     train_dataset["mg_epsilon"] = mg_epsilon

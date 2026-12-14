@@ -7,8 +7,9 @@ an explicit, orientation-dependent term (OpenMM only, see
 attraction.  At generation two things change:
 
 1. **Polar backbone prior.**  The mg prior attracts the polar backbone atoms
-   to each other at hydrogen-bond distances (H-O, and N-O at 2.8 A, C-N at
-   3.9 A, N-N at 4.5 A, O-O): a mean-field stand-in for the hydrogen bond.
+   to each other at hydrogen-bond distances (the isotropic H-bond triplet
+   H-O 3.45 / N-O 1.725 / C-H 1.725 kJ/mol of type_definitions PAIR_EPS, and
+   C-N, N-N, O-O): a mean-field stand-in for the hydrogen bond.
    With an explicit term these attractions would count it twice, so for the
    *backbone* atoms of these pairs the prior becomes purely repulsive (c6 = 0).
    In production, backbone H-O and N-O contacts between atoms at least 3
@@ -40,6 +41,11 @@ ROLES = ("", "N", "H", "C", "O")
 ROLE_INDEX = {name: k for k, name in enumerate(ROLES) if name}
 # Pairs of backbone roles whose mg prior becomes repulsive with --hbond.
 REPULSIVE_BACKBONE_PAIRS = (("H", "O"), ("N", "O"), ("C", "N"), ("N", "N"), ("O", "O"))
+# Pairs of backbone roles with no interaction with --hbond (c12 = 0 in the table): C-H, the third pair of the
+# isotropic backbone H-bond triplet of the matrix (H-O 3.45, N-O 1.725, C-H 1.725; type_definitions PAIR_EPS), which
+# the geometric term replaces. Without the triplet H has no interaction with C (H pairs only with acceptors), so this
+# keeps the --hbond prior as it was; these pairs are not learned either (lj.init_LJ_datasets).
+NO_INTERACTION_BACKBONE_PAIRS = (("C", "H"),)
 
 
 def backbone_roles(atom_names, chem_types):
@@ -65,7 +71,8 @@ def sbtype_roles(meGO_ensemble):
 def backbone_repulsive_c12(meGO_ensemble):
     """
     The 5 x 5 table of the repulsive backbone prior: c12 for the role pairs of
-    ``REPULSIVE_BACKBONE_PAIRS`` (symmetric), NaN elsewhere (no backbone rule).
+    ``REPULSIVE_BACKBONE_PAIRS`` (symmetric), 0 for ``NO_INTERACTION_BACKBONE_PAIRS``
+    (no interaction), NaN elsewhere (no backbone rule).
 
     The value is the default repulsive c12 of the two chemical types
     (``type_definitions._c12_df``, as for the ``rep`` of a contact); if the
@@ -82,6 +89,8 @@ def backbone_repulsive_c12(meGO_ensemble):
         if not value > 0.0:
             value = float(np.sqrt(rc_c12[a] * rc_c12[b]))
         out[ROLE_INDEX[a], ROLE_INDEX[b]] = out[ROLE_INDEX[b], ROLE_INDEX[a]] = value
+    for a, b in NO_INTERACTION_BACKBONE_PAIRS:
+        out[ROLE_INDEX[a], ROLE_INDEX[b]] = out[ROLE_INDEX[b], ROLE_INDEX[a]] = 0.0
     return out
 
 
