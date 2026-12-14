@@ -169,8 +169,8 @@ def set_sig_epsilon(meGO_LJ, parameters):
         E       = epsilon_0                                     (scale "epsilon0", default), or
         E       = epsilon_0 - epsilon_min                       (scale "epsilon0_minus_min", previous rule), or
         E       = kB T / max(n_eff, 1)                          (scale "temperature", per pair)
-        s       = E / |ln p_floor|                              (energy per e-fold)
-        P       = max(rc_probability, p_floor)                  (reference probability, floored)
+        s       = E / |ln t_RC|                                 (energy per e-fold)
+        P       = max(rc_probability, t_RC)                     (reference probability, floored)
         eps_lin = eps_p + s * ln(probability / P)
         eps_train = epsilon_min + E + s * ln(probability)       (training-only energy; train_cap only;
                                                                  = epsilon_0 + s * ln(probability) for epsilon0_minus_min)
@@ -178,12 +178,14 @@ def set_sig_epsilon(meGO_LJ, parameters):
     The largest energy added on top of the prior is E (probability = 1, P = p_floor). epsilon_min is the
     smallest attractive epsilon and the threshold of the repulsive cases, not part of the scale (default).
 
+    Thresholds: t_MD = p_floor (training) and t_RC = p_floor_rc (reference). t_RC = t_MD unless p_rc_th,
+    in which case t_RC comes from the cumulative distribution of the reference probabilities.
+
     Logit rule (logit only): the log ratio is replaced by the change of log-odds and the normalisation by
     the reference threshold,
 
         change  = logit(p*_MD) - logit(p*_RC),   p* = max(p, t) * (1 - t)   (``logit_change``;
-                                                 t = t_MD = p_floor for the training, t_RC = p_floor_rc
-                                                 for the reference)
+                                                 t = t_MD for the training, t_RC for the reference)
         s       = E / |logit(t_RC)|
         eps_lin = eps_p + s * change
 
@@ -211,7 +213,8 @@ def set_sig_epsilon(meGO_LJ, parameters):
 
     Properties:
     - Sign: p_floor <= md_threshold <= probability, so probability > rc_probability always gives
-      epsilon >= epsilon_prior (and a depletion never gives more attraction).
+      epsilon >= epsilon_prior (and a depletion never gives more attraction). With p_rc_th this holds
+      for t_RC <= t_MD; for t_RC > t_MD a contact with rc_probability < probability < t_RC can lose energy.
     - Training cap (train_cap only): an enrichment gives at most eps_train, the energy the training probability alone
       earns on the absolute scale (epsilon_min at p_floor, epsilon_0 at probability 1), unless the prior
       is already above it, in which case the prior is kept. The cap binds only for prior-attractive
@@ -240,8 +243,8 @@ def set_sig_epsilon(meGO_LJ, parameters):
         temperature scale; p_floor_rc for the logit rule.
     parameters : argparse.Namespace
         Parsed arguments: ``scale`` ("epsilon0", "epsilon0_minus_min" or "temperature", default "epsilon0"),
-        ``logit`` (default False), ``train_cap`` (default False) and ``band_promotion`` (default False);
-        ``epsilon_min`` is read from ``config``.
+        ``logit`` (default False), ``p_rc_th`` (used in contacts), ``train_cap`` (default False) and
+        ``band_promotion`` (default False); ``epsilon_min`` is read from ``config``.
 
     Returns
     -------
@@ -271,16 +274,18 @@ def set_sig_epsilon(meGO_LJ, parameters):
     else:
         raise ValueError(f"Unknown reweighting scale: {scale}")
     above_md = meGO_LJ["probability"] >= meGO_LJ["md_threshold"]
+    # thresholds: t_MD for the training probability, t_RC for the reference probability and the normalisation
+    # (t_RC = t_MD unless p_rc_th, see contacts.initialize_molecular_contacts)
+    t_md = meGO_LJ["p_floor"]
+    t_rc = meGO_LJ["p_floor_rc"] if "p_floor_rc" in meGO_LJ.columns else t_md
     if getattr(parameters, "logit", False):
-        # change of log-odds; training threshold t_MD for p_MD, reference threshold t_RC for p_RC and the normalisation
-        t_md, t_rc = meGO_LJ["p_floor"], meGO_LJ["p_floor_rc"]
         change = logit_change(meGO_LJ["probability"], meGO_LJ["rc_probability"], t_md, t_rc)
         s = E / np.abs(logit(t_rc))
     else:
-        P = np.maximum(meGO_LJ["rc_probability"], meGO_LJ["p_floor"])
+        P = np.maximum(meGO_LJ["rc_probability"], t_rc)
         with np.errstate(divide="ignore", invalid="ignore"):
             change = np.log(meGO_LJ["probability"] / P)
-        s = E / np.abs(np.log(meGO_LJ["p_floor"]))
+        s = E / np.abs(np.log(t_rc))
     eps_lin = eps_p + s * change
 
     # band (0, epsilon_min]: promote the strongest contacts to epsilon_min, keeping the p_MD-weighted
@@ -776,13 +781,16 @@ def generate_LJ(meGO_ensemble, train_dataset, parameters):
     scale_note = ""
     if getattr(parameters, "scale", "epsilon0") == "temperature":
         scale_note += suggest_epsilon(meGO_LJ)
-    if getattr(parameters, "logit", False):
+    if getattr(parameters, "logit", False) or getattr(parameters, "p_rc_th", False):
         # one line per training matrix (thresholds are per training and reference matrix)
         thr = meGO_LJ[["source", "reference", "p_floor", "p_floor_rc"]].drop_duplicates()
         for src, ref, t_md, t_rc in thr.itertuples(index=False):
+            rule, norm = (
+                ("logit", abs(logit(t_rc))) if getattr(parameters, "logit", False) else ("ln", abs(np.log(t_rc)))
+            )
             scale_note += (
-                f" - logit, training {src}, reference {ref}: t_MD = {t_md:.3g}, t_RC = {t_rc:.3g}, "
-                f"normalisation |logit(t_RC)| = {abs(logit(t_rc)):.3f}\n"
+                f" - thresholds, training {src}, reference {ref}: t_MD = {t_md:.3g}, t_RC = {t_rc:.3g}, "
+                f"normalisation |{rule}(t_RC)| = {norm:.3f}\n"
             )
     if scale_note:
         for line in scale_note.strip().splitlines():

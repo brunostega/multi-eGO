@@ -78,8 +78,16 @@ _args_dict_shared = {
         "action": "store_true",
         "help": "Use the change of contact log-odds instead of the log ratio: "
         "logit(p_MD*) - logit(p_RC*), with p* = max(p, t) * (1 - t), t = t_MD (training probability threshold) "
-        "for the training and t_RC (reference probability threshold) for the reference, normalised by "
-        "|logit(t_RC)| instead of |ln p_floor|. Off by default.",
+        "for the training and t_RC (reference probability threshold, see p_rc_th) for the reference, normalised by "
+        "|logit(t_RC)|. Off by default.",
+    },
+    "--p_rc_th": {
+        "default": False,
+        "action": "store_true",
+        "help": "Give the reference its own probability threshold t_RC, defined as md_threshold but from the "
+        "cumulative distribution of the reference probabilities (capped at p_floor_max; md_threshold if they are "
+        "all 0). t_RC floors the reference probability and sets the normalisation (|ln t_RC|, or |logit(t_RC)| "
+        "with logit). Off by default: t_RC = t_MD, the training threshold.",
     },
     "--band_promotion": {
         "default": False,

@@ -552,9 +552,21 @@ class TestLogit:
         assert np.isclose(x, self._lg(0.5 * (1 - tm)) - self._lg(tr * (1 - tr)))
 
     def test_off_by_default(self):
-        """Without the flag the log ratio is used (p_floor_rc ignored)."""
+        """Without the flag the log ratio is used."""
         kw = dict(probability=0.9, rc_probability=0.01, md_threshold=1e-3, p_floor=1e-3, epsilon_0=0.3)
-        res = self.set_sig_epsilon(self._row(t_rc=1e-5, **kw), _make_args())
+        res = self.set_sig_epsilon(self._row(**kw), _make_args())
+        assert abs(res.iloc[0]["epsilon"] - 0.3 * np.log(0.9 / 0.01) / abs(np.log(1e-3))) < 1e-12
+
+    def test_log_ratio_uses_reference_threshold(self):
+        """Log ratio with t_RC != t_MD (p_rc_th): P = max(p_RC, t_RC), s = E / |ln t_RC|."""
+        tm, tr = 1e-3, 1e-5
+        kw = dict(probability=0.9, rc_probability=1e-4, md_threshold=tm, p_floor=tm, epsilon_0=0.3)
+        res = self.set_sig_epsilon(self._row(t_rc=tr, **kw), _make_args())
+        assert abs(res.iloc[0]["epsilon"] - 0.3 * np.log(0.9 / 1e-4) / abs(np.log(tr))) < 1e-12
+
+    def test_without_p_floor_rc_column_uses_p_floor(self):
+        kw = dict(probability=0.9, rc_probability=0.01, md_threshold=1e-3, p_floor=1e-3, epsilon_0=0.3)
+        res = self.set_sig_epsilon(_lj_row(**kw), _make_args())
         assert abs(res.iloc[0]["epsilon"] - 0.3 * np.log(0.9 / 0.01) / abs(np.log(1e-3))) < 1e-12
 
     def test_attractive_logit_rule(self):
@@ -755,15 +767,28 @@ class TestInitializeMolecularContacts:
         prior = self._make_prior_matrix([0.0, 0.0, 0.0, 0.0])
         prior["rc_probability"] = [0.4, 0.2, 0.1, 0.05]
         result = self.func(
-            self._make_contact_matrix([0.9, 0.5, 0.3, 0.1]), prior, _make_args(), {"reference": "ref", "epsilon": 0.3}
+            self._make_contact_matrix([0.9, 0.5, 0.3, 0.1]),
+            prior,
+            _make_args(p_rc_th=True),
+            {"reference": "ref", "epsilon": 0.3},
         )
         assert result["p_floor_rc"].iloc[0] == 0.05  # cumsum / norm = 0.53, 0.8, 0.93, 1 > p_to_learn at 0.05
 
-    def test_p_floor_rc_falls_back_to_p_floor(self):
+    def test_p_floor_rc_is_p_floor_without_flag(self):
+        prior = self._make_prior_matrix([0.0, 0.0, 0.0, 0.0])
+        prior["rc_probability"] = [0.4, 0.2, 0.1, 0.05]
+        result = self.func(
+            self._make_contact_matrix([0.9, 0.5, 0.3, 0.1]), prior, _make_args(), {"reference": "ref", "epsilon": 0.3}
+        )
+        assert (result["p_floor_rc"] == result["p_floor"]).all()
+
+    def test_p_floor_rc_all_zero_falls_back_to_md_threshold(self):
+        prior = self._make_prior_matrix([0.0, 0.0, 0.0, 0.0])
+        prior["rc_probability"] = [0.0, 0.0, 0.0, 0.0]
         result = self.func(
             self._make_contact_matrix([0.9, 0.5, 0.3, 0.1]),
-            self._make_prior_matrix([0.0, 0.0, 0.0, 0.0]),
-            _make_args(),
+            prior,
+            _make_args(p_rc_th=True),
             {"reference": "ref", "epsilon": 0.3},
         )
         assert (result["p_floor_rc"] == result["p_floor"]).all()
