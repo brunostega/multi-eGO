@@ -10,6 +10,9 @@ import pandas as pd
 import itertools
 import time
 
+# Boltzmann constant in kJ/(mol K), for the temperature scale of the reweighting
+KB_KJ_MOL_K = 0.0083144626
+
 
 def create_linearized_mask(
     set1,
@@ -61,6 +64,69 @@ def create_linearized_mask(
     return mask
 
 
+def compute_n_eff(train_dataset):
+    """
+    Mean number of atom contacts formed when a residue pair is in contact (nesting assumption).
+
+    For each residue pair R (one training matrix: same source, reference, intra/inter flag and
+    molecules) and each simulation X (training: ``probability``, reference: ``rc_probability``)
+
+        p_R^X   = max_{k in R} p_k^X
+        n_eff^X = sum_{k in R, learned} p_k^X / p_R^X
+
+    where "learned" are the atom pairs that receive a correction (``learned`` and
+    ``probability >= md_threshold``). The two are averaged with weights p_R^X, i.e. how often
+    each simulation forms the residue contact:
+
+        n_eff = (p_R^RC n_eff^RC + p_R^MD n_eff^MD) / (p_R^RC + p_R^MD).
+
+    The correction of a residue contact is then shared among its atom pairs, each receiving
+    kB T / n_eff (scale temperature, see set_sig_epsilon).
+
+    Parameters
+    ----------
+    train_dataset : pd.DataFrame
+        Columns ai, aj (sbtype names ending in _<resnum>), molecule_name_ai, molecule_name_aj,
+        same_chain, source, reference, probability, rc_probability, md_threshold, learned.
+
+    Returns
+    -------
+    np.ndarray
+        n_eff per row (NaN where neither simulation forms the residue contact).
+    """
+    if train_dataset.empty:
+        return np.array([], dtype=float)
+    res_i = train_dataset["ai"].astype(str).str.rsplit("_", n=1).str[1].astype(int).to_numpy()
+    res_j = train_dataset["aj"].astype(str).str.rsplit("_", n=1).str[1].astype(int).to_numpy()
+    keys = [
+        train_dataset["source"].astype(str).to_numpy(),
+        train_dataset["reference"].astype(str).to_numpy(),
+        train_dataset["same_chain"].fillna(False).astype(bool).to_numpy(),
+        train_dataset["molecule_name_ai"].astype(str).to_numpy(),
+        train_dataset["molecule_name_aj"].astype(str).to_numpy(),
+        res_i,
+        res_j,
+    ]
+    group = pd.Series(pd.MultiIndex.from_arrays(keys).factorize()[0])
+
+    p_md = train_dataset["probability"].fillna(0.0).to_numpy(dtype=float)
+    p_rc = train_dataset["rc_probability"].fillna(0.0).to_numpy(dtype=float)
+    learnable = train_dataset["learned"].fillna(False).astype(bool).to_numpy() & (
+        p_md >= train_dataset["md_threshold"].to_numpy(dtype=float)
+    )
+
+    weight, weighted_n = np.zeros(len(group)), np.zeros(len(group))
+    for p in (p_rc, p_md):
+        p_R = pd.Series(p).groupby(group).transform("max").to_numpy()
+        s_learn = pd.Series(p * learnable).groupby(group).transform("sum").to_numpy()
+        with np.errstate(divide="ignore", invalid="ignore"):
+            n_x = np.where(p_R > 0, s_learn / p_R, 0.0)
+        weight += p_R
+        weighted_n += p_R * n_x
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(weight > 0, weighted_n / weight, np.nan)
+
+
 def set_sig_epsilon(meGO_LJ, parameters):
     """
     Set sigma and epsilon for all LJ interactions from the training and reference probabilities.
@@ -68,8 +134,9 @@ def set_sig_epsilon(meGO_LJ, parameters):
     Prior-anchored, single-scale rule. With eps_p = max(0, epsilon_prior),
 
         E       = epsilon_0                                     (scale "epsilon0", default), or
-        E       = epsilon_0 - epsilon_min                       (scale "epsilon0_minus_min", previous rule)
-        s       = E / |ln p_floor|                              (energy per e-fold, same for all pairs)
+        E       = epsilon_0 - epsilon_min                       (scale "epsilon0_minus_min", previous rule), or
+        E       = kB T / max(n_eff, 1)                          (scale "temperature", per pair)
+        s       = E / |ln p_floor|                              (energy per e-fold)
         P       = max(rc_probability, p_floor)                  (reference probability, floored)
         eps_lin = eps_p + s * ln(probability / P)
         eps_train = epsilon_min + E + s * ln(probability)       (training-only energy; train_cap only;
@@ -77,6 +144,12 @@ def set_sig_epsilon(meGO_LJ, parameters):
 
     The largest energy added on top of the prior is E (probability = 1, P = p_floor). epsilon_min is the
     smallest attractive epsilon and the threshold of the repulsive cases, not part of the scale (default).
+
+    Temperature scale: T is the training temperature (K) and n_eff (``compute_n_eff``) the mean number
+    of atom contacts formed when the residue pair is in contact, so the free-energy change of a residue
+    contact (at most kB T per e-fold of |ln p_floor|) is shared among its atom pairs. n_eff is floored at 1,
+    so no atom pair gains more than kB T. Everything else (log ratio, P, thresholds, walls, train_cap,
+    band_promotion) is the same as for the epsilon scales.
 
     Only contacts with probability >= md_threshold are learned; the others keep the prior.
 
@@ -109,7 +182,7 @@ def set_sig_epsilon(meGO_LJ, parameters):
       (as on the openmm2 branch). LJ is not used below epsilon_min, so the band's attraction is kept by
       promoting its strongest contacts instead of being dropped.
     - Limit: E -> 0 gives s -> 0 and every contact returns to its prior (epsilon_0 -> 0 for the default
-      scale, epsilon_0 -> epsilon_min for epsilon0_minus_min).
+      scale, epsilon_0 -> epsilon_min for epsilon0_minus_min, T -> 0 for temperature).
 
     Repulsive entries are stored as epsilon = -c12, with sigma = c12^(1/12) / 2^(1/6).
 
@@ -117,9 +190,10 @@ def set_sig_epsilon(meGO_LJ, parameters):
     ----------
     meGO_LJ : pd.DataFrame
         DataFrame with probability, rc_probability, md_threshold, p_floor, epsilon_0,
-        epsilon_prior, sigma_prior, distance, rc_distance and rep.
+        epsilon_prior, sigma_prior, distance, rc_distance and rep; temperature and n_eff for the
+        temperature scale.
     parameters : argparse.Namespace
-        Parsed arguments: ``scale`` ("epsilon0" or "epsilon0_minus_min", default "epsilon0"),
+        Parsed arguments: ``scale`` ("epsilon0", "epsilon0_minus_min" or "temperature", default "epsilon0"),
         ``train_cap`` (default False) and ``band_promotion`` (default False); ``epsilon_min`` is read
         from ``config``.
 
@@ -145,6 +219,9 @@ def set_sig_epsilon(meGO_LJ, parameters):
     elif scale == "epsilon0":
         E = eps_0
         eps_top = eps_min + eps_0
+    elif scale == "temperature":
+        E = KB_KJ_MOL_K * meGO_LJ["temperature"] / np.maximum(meGO_LJ["n_eff"], 1.0)
+        eps_top = eps_min + E
     else:
         raise ValueError(f"Unknown reweighting scale: {scale}")
     s = E / np.abs(np.log(meGO_LJ["p_floor"]))
@@ -328,6 +405,7 @@ def init_LJ_datasets(meGO_ensemble, matrices, args):
         "source",
         "reference",
         "epsilon_0",
+        "temperature",
         "epsilon_prior",
         "sigma_prior",
         "md_threshold",
@@ -563,7 +641,10 @@ def init_LJ_datasets(meGO_ensemble, matrices, args):
     train_dataset["mg_sigma"] = mg_sigma
 
     train_dataset.dropna(subset=["mg_sigma"], inplace=True)
-    train_dataset = train_dataset.loc[train_dataset["rep"] > 0.0]
+    train_dataset = train_dataset.loc[train_dataset["rep"] > 0.0].copy()
+
+    # mean number of atom contacts per residue contact (scale temperature)
+    train_dataset["n_eff"] = compute_n_eff(train_dataset)
 
     if (np.abs(train_dataset["cutoff"] - 1.45 * train_dataset["rep"] ** (1 / 12))).max() > 1e-5:
         detail = (
@@ -580,6 +661,37 @@ def _add_c6_c12(df):
     """Compute c6/c12 columns in-place from epsilon and sigma."""
     df["c6"] = np.where(df["epsilon"] < 0.0, 0.0, 4 * df["epsilon"] * df["sigma"] ** 6)
     df["c12"] = np.where(df["epsilon"] < 0.0, -df["epsilon"], 4 * df["epsilon"] * df["sigma"] ** 12)
+
+
+def suggest_epsilon(meGO_LJ):
+    """
+    epsilon on the default scale (epsilon0) equivalent to the temperature scale: kB T / mean(n_eff).
+
+    For each reference (training temperature T), the mean of n_eff (floored at 1, as in set_sig_epsilon)
+    is taken over the contacts that are learned (learned and probability >= md_threshold).
+
+    Parameters
+    ----------
+    meGO_LJ : pd.DataFrame
+        Rows to be reweighted, with reference, temperature, n_eff, probability and md_threshold.
+
+    Returns
+    -------
+    str
+        One line per reference, for the terminal and meGO.log.
+    """
+    lines = []
+    sel = meGO_LJ.loc[meGO_LJ["probability"] >= meGO_LJ["md_threshold"]]
+    for (ref, T), g in sel.groupby(["reference", "temperature"], observed=True):
+        n = np.maximum(g["n_eff"].dropna(), 1.0)
+        if n.empty:
+            continue
+        lines.append(
+            f" - scale temperature, reference {ref}: T = {T:g} K, kB T = {KB_KJ_MOL_K * T:.4f} kJ/mol, "
+            f"mean n_eff = {n.mean():.2f} over {len(n)} contacts, suggested epsilon (scale epsilon0) "
+            f"= kB T / mean(n_eff) = {KB_KJ_MOL_K * T / n.mean():.4f} kJ/mol\n"
+        )
+    return "".join(lines)
 
 
 def generate_LJ(meGO_ensemble, train_dataset, parameters):
@@ -607,6 +719,12 @@ def generate_LJ(meGO_ensemble, train_dataset, parameters):
     st = time.time()
     _term.sub("Set sigma and epsilon")
     meGO_LJ = train_dataset[train_dataset["learned"] == 1].copy()
+
+    scale_note = ""
+    if getattr(parameters, "scale", "epsilon0") == "temperature":
+        scale_note = suggest_epsilon(meGO_LJ)
+        for line in scale_note.strip().splitlines():
+            _term.note(line.strip())
 
     needed_fields = [
         "molecule_name_ai",
@@ -685,7 +803,7 @@ def generate_LJ(meGO_ensemble, train_dataset, parameters):
 
         meGO_LJ = meGO_LJ[needed_fields]
 
-        stat_str = fileio.print_stats(meGO_LJ)
+        stat_str = scale_note + fileio.print_stats(meGO_LJ)
 
         # --- identify duplicates ON ORIGINAL DATA ---
         dup_mask = meGO_LJ.duplicated(subset=["ai", "aj"], keep=False)

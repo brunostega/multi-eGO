@@ -5,6 +5,7 @@ Covers:
 - model_config.ModelConfig
 - lj.create_linearized_mask
 - lj.set_sig_epsilon
+- lj.compute_n_eff, lj.suggest_epsilon
 - contacts.initialize_molecular_contacts
 - contacts._path_to_matrix_name
 - contacts.check_intra_domain_complementarity
@@ -411,6 +412,111 @@ class TestReweightingScale:
             self._run(_make_args(scale="bogus"))
 
 
+class TestTemperatureScale:
+    """scale temperature: E = kB T / max(n_eff, 1) per contact; everything else as for the epsilon scales."""
+
+    EPS_MIN = 0.07
+    KB = 0.0083144626
+
+    @pytest.fixture(autouse=True)
+    def load_module(self, stub_deps):
+        from multiego.lj import set_sig_epsilon, compute_n_eff, suggest_epsilon
+
+        self.set_sig_epsilon = set_sig_epsilon
+        self.compute_n_eff = compute_n_eff
+        self.suggest_epsilon = suggest_epsilon
+
+    def _row_T(self, T, n_eff, **kw):
+        row = _lj_row(epsilon_0=np.nan, **kw)
+        row["temperature"] = T
+        row["n_eff"] = n_eff
+        return row
+
+    def test_attractive_uses_kT_over_neff(self):
+        p, prc, fl, T, n = 0.4, 0.01, 1e-3, 300.0, 2.0
+        row = self._row_T(T, n, probability=p, rc_probability=prc, md_threshold=fl, p_floor=fl, distance=0.38)
+        res = self.set_sig_epsilon(row, _make_args(scale="temperature"))
+        e = self.KB * T / n * np.log(p / prc) / abs(np.log(fl))
+        assert res.iloc[0]["learned"] == 1
+        assert abs(res.iloc[0]["epsilon"] - e) < 1e-12
+        assert abs(res.iloc[0]["sigma"] - 0.38 / 2 ** (1 / 6)) < 1e-10
+
+    def test_same_as_epsilon0_with_epsilon_kT_over_neff(self):
+        """For one contact the temperature scale equals scale epsilon0 with epsilon = kB T / n_eff."""
+        T, n, fl = 310.0, 3.0, 1e-3
+        kw = dict(probability=0.3, rc_probability=0.02, md_threshold=fl, p_floor=fl, epsilon_prior=0.05)
+        res_T = self.set_sig_epsilon(self._row_T(T, n, **kw), _make_args(scale="temperature"))
+        res_e = self.set_sig_epsilon(_lj_row(epsilon_0=self.KB * T / n, **kw), _make_args(scale="epsilon0"))
+        assert abs(res_T.iloc[0]["epsilon"] - res_e.iloc[0]["epsilon"]) < 1e-12
+
+    def test_max_gain_is_kT_over_neff(self):
+        fl, T, n = 1e-3, 300.0, 4.0
+        row = self._row_T(T, n, probability=1.0, rc_probability=0.0, md_threshold=fl, p_floor=fl, epsilon_prior=0.1)
+        res = self.set_sig_epsilon(row, _make_args(scale="temperature"))
+        assert abs(res.iloc[0]["epsilon"] - (0.1 + self.KB * T / n)) < 1e-12
+
+    def test_neff_floored_at_one(self):
+        fl, T = 1e-3, 300.0
+        kw = dict(probability=1.0, rc_probability=0.0, md_threshold=fl, p_floor=fl)
+        res = self.set_sig_epsilon(self._row_T(T, 0.3, **kw), _make_args(scale="temperature"))
+        assert abs(res.iloc[0]["epsilon"] - self.KB * T) < 1e-12
+
+    def test_harder_wall_uses_temperature_scale(self):
+        fl, T, n = 1e-3, 300.0, 1.0
+        kw = dict(probability=0.002, rc_probability=0.5, md_threshold=fl, p_floor=fl, epsilon_prior=-1e-6, rep=2e-6)
+        res = self.set_sig_epsilon(self._row_T(T, n, rc_distance=0.4, **kw), _make_args(scale="temperature"))
+        dE = self.KB * T / n * np.log(0.5 / 0.002) / abs(np.log(fl))
+        assert abs(res.iloc[0]["epsilon"] + (2e-6 + dE * 0.4**12)) < 1e-15
+
+    def test_band_promotion_with_temperature(self):
+        """band_promotion acts on eps_lin from the temperature scale: a band contact alone is promoted."""
+        fl, T, n = 1e-3, 300.0, 10.0
+        s = self.KB * T / n / abs(np.log(fl))
+        row = self._row_T(T, n, probability=0.3, rc_probability=0.3 * np.exp(-0.05 / s), md_threshold=fl, p_floor=fl)
+        row["epsilon_prior"] = -2e-6
+        off = self.set_sig_epsilon(row.copy(), _make_args(scale="temperature"))
+        on = self.set_sig_epsilon(row.copy(), _make_args(scale="temperature", band_promotion=True))
+        assert (off["learned"] == 0).all()
+        assert on.iloc[0]["learned"] == 1 and abs(on.iloc[0]["epsilon"] - self.EPS_MIN) < 1e-9
+
+    def test_suggest_epsilon(self):
+        df = pd.DataFrame(
+            {
+                "reference": ["ref"] * 3,
+                "temperature": [300.0] * 3,
+                "n_eff": [2.0, 4.0, 0.5],
+                "probability": [0.5, 0.5, 1e-4],
+                "md_threshold": [1e-3] * 3,
+            }
+        )
+        out = self.suggest_epsilon(df)
+        assert f"{self.KB * 300 / 3.0:.4f}" in out  # mean over learned contacts: (2 + 4) / 2
+        assert "2 contacts" in out
+
+    def test_compute_n_eff_nesting(self):
+        """One residue pair, three atom pairs: n_eff = sum p / max p, prior and training weighted by p_R."""
+        df = pd.DataFrame(
+            {
+                "ai": ["CA_P_1", "CB_P_1", "N_P_1", "CA_P_2"],
+                "aj": ["CA_P_5", "CB_P_5", "O_P_5", "CA_P_7"],
+                "molecule_name_ai": ["1_P"] * 4,
+                "molecule_name_aj": ["1_P"] * 4,
+                "same_chain": [True] * 4,
+                "source": ["md"] * 4,
+                "reference": ["ref"] * 4,
+                "probability": [0.4, 0.3, 0.1, 0.2],
+                "rc_probability": [0.2, 0.1, 0.0, 0.0],
+                "md_threshold": [0.05] * 4,
+                "learned": [True] * 4,
+            }
+        )
+        n = self.compute_n_eff(df)
+        n_md, n_rc = (0.4 + 0.3 + 0.1) / 0.4, (0.2 + 0.1) / 0.2
+        expected = (0.2 * n_rc + 0.4 * n_md) / (0.2 + 0.4)
+        assert np.allclose(n[:3], expected)
+        assert np.isclose(n[3], 1.0)
+
+
 class TestBandPromotion:
     """band_promotion: contacts with 0 < eps_lin <= epsilon_min promoted to epsilon_min down to eps_t."""
 
@@ -545,6 +651,17 @@ class TestInitializeMolecularContacts:
             {"reference": "ref", "epsilon": 0.25},
         )
         assert result["epsilon_0"].iloc[0] == 0.25
+        assert np.isnan(result["temperature"].iloc[0])
+
+    def test_temperature_set_from_reference(self):
+        result = self.func(
+            self._make_contact_matrix([0.9]),
+            self._make_prior_matrix([0.0]),
+            _make_args(),
+            {"reference": "ref", "temperature": 300.0},
+        )
+        assert result["temperature"].iloc[0] == 300.0
+        assert np.isnan(result["epsilon_0"].iloc[0])
 
     def test_p_floor_is_md_threshold(self):
         """p_floor = md_threshold when md_threshold < p_floor_max."""
@@ -796,6 +913,24 @@ class TestValidateArgs:
 
     def test_valid_args_pass(self):
         self.validate(_make_args(system="GB1", egos="production", input_refs=[self._valid_ref()]))
+
+    def test_temperature_scale_needs_temperature_not_epsilon(self):
+        ref = {"matrix": "intramat_1_1", "epsilon": None, "temperature": 300.0, "train": ["md"], "reference": "r"}
+        self.validate(_make_args(system="GB1", egos="production", scale="temperature", input_refs=[ref]))
+        ref_no_T = dict(ref, temperature=None, epsilon=0.3)
+        with pytest.raises(ValueError, match="temperature"):
+            self.validate(_make_args(system="GB1", egos="production", scale="temperature", input_refs=[ref_no_T]))
+        with pytest.raises(ValueError, match="positive"):
+            self.validate(
+                _make_args(
+                    system="GB1", egos="production", scale="temperature", input_refs=[dict(ref, temperature=-1.0)]
+                )
+            )
+
+    def test_epsilon_scale_still_needs_epsilon(self):
+        ref = {"matrix": "intramat_1_1", "epsilon": None, "temperature": 300.0, "train": ["md"], "reference": "r"}
+        with pytest.raises(ValueError, match="epsilon"):
+            self.validate(_make_args(system="GB1", egos="production", input_refs=[ref]))
 
     def test_missing_system_exits(self):
         with pytest.raises(ValueError, match="No system name found"):

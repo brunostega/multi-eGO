@@ -58,11 +58,13 @@ _args_dict_shared = {
     "--scale": {
         "type": str,
         "default": "epsilon0",
-        "choices": ["epsilon0", "epsilon0_minus_min"],
-        "help": "Energy scale of the reweighting. 'epsilon0' (default): the energy added on top of the prior "
-        "is epsilon * ln(p_MD / P) / |ln p_floor|, so the largest addition is epsilon. 'epsilon0_minus_min': "
-        "the previous rule, with epsilon - epsilon_min in place of epsilon. epsilon_min remains the "
-        "smallest attractive epsilon in both.",
+        "choices": ["epsilon0", "epsilon0_minus_min", "temperature"],
+        "help": "Energy scale E of the reweighting: the energy added on top of the prior is "
+        "E * ln(p_MD / P) / |ln p_floor|, so the largest addition is E. 'epsilon0' (default): E = epsilon. "
+        "'epsilon0_minus_min': the previous rule, E = epsilon - epsilon_min. 'temperature': E = kB T / n_eff "
+        "per contact, with T the temperature (K) of the training (per reference, key temperature) and n_eff "
+        "the mean number of atom contacts formed when the residue pair is in contact; epsilon is then not "
+        "needed. epsilon_min remains the smallest attractive epsilon in all.",
     },
     "--train_cap": {
         "default": False,
@@ -117,7 +119,11 @@ args_dict = {
     },
     "--epsilon": {
         "type": float,
-        "help": "Maximum interaction energy per contact.",
+        "help": "Maximum interaction energy per contact (scales epsilon0 and epsilon0_minus_min).",
+    },
+    "--temperature": {
+        "type": float,
+        "help": "Temperature (K) of the training simulation (scale temperature).",
     },
 }
 
@@ -150,8 +156,13 @@ args_dict_single_reference = {
     },
     "--epsilon": {
         "type": float,
-        "help": "Maximum interaction energy per contact.",
-        "required": True,
+        "help": "Maximum interaction energy per contact (scales epsilon0 and epsilon0_minus_min).",
+        "required": False,
+    },
+    "--temperature": {
+        "type": float,
+        "help": "Temperature (K) of the training simulation (scale temperature).",
+        "required": False,
     },
 }
 
@@ -172,7 +183,8 @@ def build_parser():
 Generates a multi-eGO model based on one or more training simulations
 and their corresponding reference simulations. In most cases one single
 parameter is required, --epsilon, that sets the maximum interaction energy
-for a contact pair.
+for a contact pair (or, with --scale temperature, --temperature, the
+temperature in K of the training simulation).
 """,
         epilog="""\
   example usage:
@@ -271,27 +283,38 @@ def validate_args(args):
         raise ValueError("No egos mode found! Please provide an egos mode.")
 
     for ref in args.input_refs:
-        required_keys = {"matrix", "epsilon", "train", "reference"}
+        scale = getattr(args, "scale", "epsilon0")
+        # energy scale: epsilon for epsilon0 / epsilon0_minus_min, the training temperature for temperature
+        scale_key = "temperature" if scale == "temperature" else "epsilon"
+        required_keys = {"matrix", "train", "reference", scale_key}
         missing_keys = required_keys - set(ref)
         if missing_keys:
             raise ValueError(f"Missing required keys in {ref}:\n{missing_keys}")
 
-        empty_required_keys = [key for key in required_keys if not ref[key]]
+        empty_required_keys = [key for key in required_keys if ref[key] is None or ref[key] == "" or ref[key] == []]
         if empty_required_keys:
             if "train" in empty_required_keys:
                 raise ValueError("No training simulations found! Please provide a list of training simulations.")
             if "epsilon" in empty_required_keys:
                 raise ValueError("No epsilon value found! Please provide an epsilon value.")
+            if "temperature" in empty_required_keys:
+                raise ValueError(
+                    "No temperature value found! With scale temperature please provide the temperature (K) "
+                    "of the training simulation."
+                )
             raise ValueError(f"Empty values for required keys in {ref}.\nMissing {empty_required_keys}")
 
-        scale = getattr(args, "scale", "epsilon0")
-        if scale == "epsilon0_minus_min" and ref["epsilon"] < config.epsilon_min:
-            raise ValueError(
-                f"--epsilon ({ref['epsilon']}) must be greater-equal than epsilon_min ({config.epsilon_min}) "
-                "with scale epsilon0_minus_min"
-            )
-        if ref["epsilon"] <= 0:
-            raise ValueError(f"--epsilon ({ref['epsilon']}) must be positive")
+        if scale == "temperature":
+            if ref["temperature"] <= 0:
+                raise ValueError(f"--temperature ({ref['temperature']}) must be positive (K)")
+        else:
+            if scale == "epsilon0_minus_min" and ref["epsilon"] < config.epsilon_min:
+                raise ValueError(
+                    f"--epsilon ({ref['epsilon']}) must be greater-equal than epsilon_min ({config.epsilon_min}) "
+                    "with scale epsilon0_minus_min"
+                )
+            if ref["epsilon"] <= 0:
+                raise ValueError(f"--epsilon ({ref['epsilon']}) must be positive")
 
     scale = getattr(args, "scale", "epsilon0")
     if scale not in args_dict["--scale"]["choices"]:
@@ -438,10 +461,18 @@ def convert_command_line_to_new_input(args, args_dict_single_input):
             raise ValueError("In the reference folder, only one matrix of the same pair is allowed")
 
         for mat in mat_type:
-            dict_input_ref.append({"reference": reference, "train": args.train, "matrix": mat, "epsilon": args.epsilon})
+            dict_input_ref.append(
+                {
+                    "reference": reference,
+                    "train": args.train,
+                    "matrix": mat,
+                    "epsilon": args.epsilon,
+                    "temperature": getattr(args, "temperature", None),
+                }
+            )
             for var in vars(args):
                 if var in [key.lstrip("--") for key, _ in args_dict_single_input.items()]:
-                    if var not in ["reference", "train", "epsilon"]:
+                    if var not in ["reference", "train", "epsilon", "temperature"]:
                         dict_input_ref[appo].update({var: getattr(args, var)})
             appo += 1
     args.input_refs = dict_input_ref

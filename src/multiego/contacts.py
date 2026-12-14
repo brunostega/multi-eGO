@@ -321,7 +321,7 @@ def initialize_molecular_contacts(contact_matrix, prior_matrix, args, reference)
     The probability floor ``p_floor = min(md_threshold, config.p_floor_max)``
     is also added. ``lj.set_sig_epsilon`` uses it as the lowest reference
     probability that is trusted, ``P = max(rc_probability, p_floor)``, and to
-    set the energy scale ``s = (epsilon_0 - epsilon_min) / |ln p_floor|``.
+    set the energy per e-fold ``s = E / |ln p_floor|`` (E from ``parameters.scale``).
     Since learning requires ``probability >= md_threshold >= p_floor``, a
     contact the training forms more often than the reference can never be
     assigned an epsilon below its prior.
@@ -338,14 +338,15 @@ def initialize_molecular_contacts(contact_matrix, prior_matrix, args, reference)
         used; ``p_to_learn`` and ``epsilon_min`` are now read from ``config``).
     reference : dict
         Single input_refs entry; ``reference["reference"]`` (name string) and
-        ``reference["epsilon"]`` (= epsilon_0, the maximum interaction energy)
-        are used.
+        ``reference["epsilon"]`` (= epsilon_0, the maximum interaction energy) and
+        ``reference["temperature"]`` (training temperature in K, scale temperature)
+        are used; the one not given is stored as NaN.
 
     Returns
     -------
     pd.DataFrame
         The input ``contact_matrix`` with added columns: ``reference``,
-        ``epsilon_0``, ``md_threshold`` and ``p_floor``.
+        ``epsilon_0``, ``temperature``, ``md_threshold`` and ``p_floor``.
     """
     # use prior matrix learned flag by matching everywhere contact matrix is not H (cutoff=0)
     contact_matrix.loc[contact_matrix["cutoff"] != 0, "learned"] = prior_matrix["rc_learned"].to_numpy()
@@ -358,7 +359,10 @@ def initialize_molecular_contacts(contact_matrix, prior_matrix, args, reference)
     else:
         md_threshold = p_sort[np.min(np.where(np.cumsum(p_sort) / norm > config.p_to_learn)[0])]
 
-    contact_matrix["epsilon_0"] = reference["epsilon"]
+    epsilon_0 = reference.get("epsilon")
+    temperature = reference.get("temperature")
+    contact_matrix["epsilon_0"] = np.nan if epsilon_0 is None else epsilon_0
+    contact_matrix["temperature"] = np.nan if temperature is None else temperature
     contact_matrix["md_threshold"] = md_threshold
     contact_matrix["p_floor"] = min(md_threshold, config.p_floor_max)
 
