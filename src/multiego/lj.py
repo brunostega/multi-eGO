@@ -127,6 +127,39 @@ def compute_n_eff(train_dataset):
         return np.where(weight > 0, weighted_n / weight, np.nan)
 
 
+def logit(q):
+    """Log-odds ln(q / (1 - q))."""
+    return np.log(q / (1.0 - q))
+
+
+def logit_change(p_md, p_rc, t_md, t_rc):
+    """
+    Change of contact log-odds from the reference to the training, with thresholded probabilities.
+
+        p*      = max(p, t) * (1 - t)       (t = t_md for the training, t_rc for the reference)
+        change  = logit(p*_MD) - logit(p*_RC)
+
+    The floor max(p, t) removes p = 0 (logit -> -inf), the factor (1 - t) removes p = 1 (logit -> +inf).
+    For p << 1 the factor cancels and logit(p) ~ ln p, so for rare contacts the change equals the log
+    ratio ln(p_MD / max(p_RC, t_rc)) (for t_md = t_rc); the (1 - p) terms only change frequent contacts.
+
+    Parameters
+    ----------
+    p_md, p_rc : array-like
+        Training and reference probabilities.
+    t_md, t_rc : array-like
+        Probability thresholds of the training and of the reference.
+
+    Returns
+    -------
+    array-like
+        The log-odds change, same shape as the inputs.
+    """
+    pm = np.maximum(p_md, t_md) * (1.0 - t_md)
+    pr = np.maximum(p_rc, t_rc) * (1.0 - t_rc)
+    return logit(pm) - logit(pr)
+
+
 def set_sig_epsilon(meGO_LJ, parameters):
     """
     Set sigma and epsilon for all LJ interactions from the training and reference probabilities.
@@ -144,6 +177,19 @@ def set_sig_epsilon(meGO_LJ, parameters):
 
     The largest energy added on top of the prior is E (probability = 1, P = p_floor). epsilon_min is the
     smallest attractive epsilon and the threshold of the repulsive cases, not part of the scale (default).
+
+    Logit rule (logit only): the log ratio is replaced by the change of log-odds and the normalisation by
+    the reference threshold,
+
+        change  = logit(p*_MD) - logit(p*_RC),   p* = max(p, t) * (1 - t)   (``logit_change``;
+                                                 t = t_MD = p_floor for the training, t_RC = p_floor_rc
+                                                 for the reference)
+        s       = E / |logit(t_RC)|
+        eps_lin = eps_p + s * change
+
+    For rare contacts this equals the log-ratio rule; frequent contacts get the (1 - p) terms. A contact
+    going from p_RC = 0.5 to p_MD = 1 gains about E, one going from never to always about 2E. The repulsive
+    case 3 uses dE = -s * change; train_cap and band_promotion act on this eps_lin.
 
     Temperature scale: T is the training temperature (K) and n_eff (``compute_n_eff``) the mean number
     of atom contacts formed when the residue pair is in contact, so the free-energy change of a residue
@@ -191,11 +237,11 @@ def set_sig_epsilon(meGO_LJ, parameters):
     meGO_LJ : pd.DataFrame
         DataFrame with probability, rc_probability, md_threshold, p_floor, epsilon_0,
         epsilon_prior, sigma_prior, distance, rc_distance and rep; temperature and n_eff for the
-        temperature scale.
+        temperature scale; p_floor_rc for the logit rule.
     parameters : argparse.Namespace
         Parsed arguments: ``scale`` ("epsilon0", "epsilon0_minus_min" or "temperature", default "epsilon0"),
-        ``train_cap`` (default False) and ``band_promotion`` (default False); ``epsilon_min`` is read
-        from ``config``.
+        ``logit`` (default False), ``train_cap`` (default False) and ``band_promotion`` (default False);
+        ``epsilon_min`` is read from ``config``.
 
     Returns
     -------
@@ -224,12 +270,18 @@ def set_sig_epsilon(meGO_LJ, parameters):
         eps_top = eps_min + E
     else:
         raise ValueError(f"Unknown reweighting scale: {scale}")
-    s = E / np.abs(np.log(meGO_LJ["p_floor"]))
-    P = np.maximum(meGO_LJ["rc_probability"], meGO_LJ["p_floor"])
     above_md = meGO_LJ["probability"] >= meGO_LJ["md_threshold"]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        log_ratio = np.log(meGO_LJ["probability"] / P)
-    eps_lin = eps_p + s * log_ratio
+    if getattr(parameters, "logit", False):
+        # change of log-odds; training threshold t_MD for p_MD, reference threshold t_RC for p_RC and the normalisation
+        t_md, t_rc = meGO_LJ["p_floor"], meGO_LJ["p_floor_rc"]
+        change = logit_change(meGO_LJ["probability"], meGO_LJ["rc_probability"], t_md, t_rc)
+        s = E / np.abs(logit(t_rc))
+    else:
+        P = np.maximum(meGO_LJ["rc_probability"], meGO_LJ["p_floor"])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            change = np.log(meGO_LJ["probability"] / P)
+        s = E / np.abs(np.log(meGO_LJ["p_floor"]))
+    eps_lin = eps_p + s * change
 
     # band (0, epsilon_min]: promote the strongest contacts to epsilon_min, keeping the p_MD-weighted
     # attraction of the whole band (LJ is not used below epsilon_min)
@@ -266,7 +318,7 @@ def set_sig_epsilon(meGO_LJ, parameters):
     meGO_LJ.loc[wall, "learned"] = 1
 
     # 3. prior repulsive depleted on the same scale: wall raised by dE at the reference contact distance
-    dE = -s * log_ratio
+    dE = -s * change
     dep = above_md & ~prior_att & (dE > eps_min)
     meGO_LJ.loc[dep, "epsilon"] = -(meGO_LJ["rep"] + dE * meGO_LJ["rc_distance"] ** 12)[dep]
     meGO_LJ.loc[dep, "learned"] = 1
@@ -410,6 +462,7 @@ def init_LJ_datasets(meGO_ensemble, matrices, args):
         "sigma_prior",
         "md_threshold",
         "p_floor",
+        "p_floor_rc",
         "rc_distance",
         "rc_probability",
         "learned",
@@ -722,7 +775,16 @@ def generate_LJ(meGO_ensemble, train_dataset, parameters):
 
     scale_note = ""
     if getattr(parameters, "scale", "epsilon0") == "temperature":
-        scale_note = suggest_epsilon(meGO_LJ)
+        scale_note += suggest_epsilon(meGO_LJ)
+    if getattr(parameters, "logit", False):
+        # one line per training matrix (thresholds are per training and reference matrix)
+        thr = meGO_LJ[["source", "reference", "p_floor", "p_floor_rc"]].drop_duplicates()
+        for src, ref, t_md, t_rc in thr.itertuples(index=False):
+            scale_note += (
+                f" - logit, training {src}, reference {ref}: t_MD = {t_md:.3g}, t_RC = {t_rc:.3g}, "
+                f"normalisation |logit(t_RC)| = {abs(logit(t_rc)):.3f}\n"
+            )
+    if scale_note:
         for line in scale_note.strip().splitlines():
             _term.note(line.strip())
 

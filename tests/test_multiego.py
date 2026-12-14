@@ -6,6 +6,7 @@ Covers:
 - lj.create_linearized_mask
 - lj.set_sig_epsilon
 - lj.compute_n_eff, lj.suggest_epsilon
+- lj.logit_change
 - contacts.initialize_molecular_contacts
 - contacts._path_to_matrix_name
 - contacts.check_intra_domain_complementarity
@@ -517,6 +518,92 @@ class TestTemperatureScale:
         assert np.isclose(n[3], 1.0)
 
 
+class TestLogit:
+    """logit: change = logit(p*_MD) - logit(p*_RC), p* = max(p, t)(1 - t), s = E / |logit(t_RC)|."""
+
+    EPS_MIN = 0.07
+
+    @pytest.fixture(autouse=True)
+    def load_module(self, stub_deps):
+        from multiego.lj import set_sig_epsilon, logit_change
+
+        self.set_sig_epsilon = set_sig_epsilon
+        self.logit_change = logit_change
+
+    @staticmethod
+    def _lg(q):
+        return np.log(q / (1 - q))
+
+    def _row(self, t_rc=None, **kw):
+        row = _lj_row(**kw)
+        row["p_floor_rc"] = row["p_floor"] if t_rc is None else t_rc
+        return row
+
+    def test_logit_change_finite_at_0_and_1(self):
+        t = 1e-3
+        top = self.logit_change(1.0, 0.0, t, t)
+        assert np.isfinite(top)
+        assert np.isclose(top, self._lg(1 - t) - self._lg(t * (1 - t)))
+        assert np.isclose(self.logit_change(0.3, 0.3, t, t), 0.0)
+
+    def test_logit_change_uses_separate_thresholds(self):
+        tm, tr = 4e-3, 2e-4
+        x = self.logit_change(0.5, 1e-5, tm, tr)
+        assert np.isclose(x, self._lg(0.5 * (1 - tm)) - self._lg(tr * (1 - tr)))
+
+    def test_off_by_default(self):
+        """Without the flag the log ratio is used (p_floor_rc ignored)."""
+        kw = dict(probability=0.9, rc_probability=0.01, md_threshold=1e-3, p_floor=1e-3, epsilon_0=0.3)
+        res = self.set_sig_epsilon(self._row(t_rc=1e-5, **kw), _make_args())
+        assert abs(res.iloc[0]["epsilon"] - 0.3 * np.log(0.9 / 0.01) / abs(np.log(1e-3))) < 1e-12
+
+    def test_attractive_logit_rule(self):
+        tm, tr, e0 = 1e-3, 5e-4, 0.3
+        kw = dict(probability=0.9, rc_probability=0.01, md_threshold=tm, p_floor=tm, epsilon_0=e0, epsilon_prior=0.02)
+        res = self.set_sig_epsilon(self._row(t_rc=tr, **kw), _make_args(logit=True))
+        change = self._lg(0.9 * (1 - tm)) - self._lg(0.01 * (1 - tr))
+        assert abs(res.iloc[0]["epsilon"] - (0.02 + e0 * change / abs(self._lg(tr)))) < 1e-12
+
+    def test_rare_contacts_match_log_ratio(self):
+        """For p << 1 and equal thresholds the logit rule equals the log-ratio rule."""
+        t = 1e-3
+        kw = dict(probability=0.02, rc_probability=0.002, md_threshold=t, p_floor=t, epsilon_0=0.3)
+        a = self.set_sig_epsilon(self._row(**kw), _make_args()).iloc[0]["epsilon"]
+        b = self.set_sig_epsilon(self._row(**kw), _make_args(logit=True)).iloc[0]["epsilon"]
+        assert abs(a - b) / a < 0.03
+
+    def test_half_to_always_gains_about_E(self):
+        t = 1e-3
+        kw = dict(probability=1.0, rc_probability=0.5, md_threshold=t, p_floor=t, epsilon_0=0.3)
+        res = self.set_sig_epsilon(self._row(**kw), _make_args(logit=True))
+        assert abs(res.iloc[0]["epsilon"] - 0.3) < 1e-3
+
+    def test_harder_wall_uses_logit_change(self):
+        t = 1e-3
+        kw = dict(
+            probability=0.002,
+            rc_probability=0.9,
+            md_threshold=t,
+            p_floor=t,
+            epsilon_prior=-1e-6,
+            rep=2e-6,
+            rc_distance=0.4,
+            epsilon_0=0.3,
+        )
+        res = self.set_sig_epsilon(self._row(**kw), _make_args(logit=True))
+        dE = -0.3 * (self._lg(0.002 * (1 - t)) - self._lg(0.9 * (1 - t))) / abs(self._lg(t))
+        assert abs(res.iloc[0]["epsilon"] + (2e-6 + dE * 0.4**12)) < 1e-15
+
+    def test_logit_with_temperature_and_band(self):
+        """logit combines with scale temperature and band_promotion without errors."""
+        t = 1e-3
+        row = self._row(probability=0.3, rc_probability=0.25, md_threshold=t, p_floor=t, epsilon_0=np.nan)
+        row["epsilon_prior"] = -2e-6
+        row["temperature"], row["n_eff"] = 300.0, 10.0
+        res = self.set_sig_epsilon(row, _make_args(scale="temperature", logit=True, band_promotion=True))
+        assert len(res) == 1 and res.iloc[0]["learned"] == 1 and abs(res.iloc[0]["epsilon"] - self.EPS_MIN) < 1e-9
+
+
 class TestBandPromotion:
     """band_promotion: contacts with 0 < eps_lin <= epsilon_min promoted to epsilon_min down to eps_t."""
 
@@ -662,6 +749,24 @@ class TestInitializeMolecularContacts:
         )
         assert result["temperature"].iloc[0] == 300.0
         assert np.isnan(result["epsilon_0"].iloc[0])
+
+    def test_p_floor_rc_from_reference(self):
+        """p_floor_rc: the cumulative rule on rc_probability over the learned pairs, capped at p_floor_max."""
+        prior = self._make_prior_matrix([0.0, 0.0, 0.0, 0.0])
+        prior["rc_probability"] = [0.4, 0.2, 0.1, 0.05]
+        result = self.func(
+            self._make_contact_matrix([0.9, 0.5, 0.3, 0.1]), prior, _make_args(), {"reference": "ref", "epsilon": 0.3}
+        )
+        assert result["p_floor_rc"].iloc[0] == 0.05  # cumsum / norm = 0.53, 0.8, 0.93, 1 > p_to_learn at 0.05
+
+    def test_p_floor_rc_falls_back_to_p_floor(self):
+        result = self.func(
+            self._make_contact_matrix([0.9, 0.5, 0.3, 0.1]),
+            self._make_prior_matrix([0.0, 0.0, 0.0, 0.0]),
+            _make_args(),
+            {"reference": "ref", "epsilon": 0.3},
+        )
+        assert (result["p_floor_rc"] == result["p_floor"]).all()
 
     def test_p_floor_is_md_threshold(self):
         """p_floor = md_threshold when md_threshold < p_floor_max."""

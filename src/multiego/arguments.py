@@ -73,6 +73,14 @@ _args_dict_shared = {
         "epsilon_min + E + s * ln(p_MD) (E the energy scale, s = E / |ln p_floor|), unless the prior is "
         "already above it. Off by default.",
     },
+    "--logit": {
+        "default": False,
+        "action": "store_true",
+        "help": "Use the change of contact log-odds instead of the log ratio: "
+        "logit(p_MD*) - logit(p_RC*), with p* = max(p, t) * (1 - t), t = t_MD (training probability threshold) "
+        "for the training and t_RC (reference probability threshold) for the reference, normalised by "
+        "|logit(t_RC)| instead of |ln p_floor|. Off by default.",
+    },
     "--band_promotion": {
         "default": False,
         "action": "store_true",

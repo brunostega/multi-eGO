@@ -346,7 +346,10 @@ def initialize_molecular_contacts(contact_matrix, prior_matrix, args, reference)
     -------
     pd.DataFrame
         The input ``contact_matrix`` with added columns: ``reference``,
-        ``epsilon_0``, ``temperature``, ``md_threshold`` and ``p_floor``.
+        ``epsilon_0``, ``temperature``, ``md_threshold``, ``p_floor`` and
+        ``p_floor_rc`` (the reference's probability threshold: the same cumulative
+        rule applied to ``rc_probability``, capped at ``config.p_floor_max``;
+        used by the logit rule).
     """
     # use prior matrix learned flag by matching everywhere contact matrix is not H (cutoff=0)
     contact_matrix.loc[contact_matrix["cutoff"] != 0, "learned"] = prior_matrix["rc_learned"].to_numpy()
@@ -365,6 +368,20 @@ def initialize_molecular_contacts(contact_matrix, prior_matrix, args, reference)
     contact_matrix["temperature"] = np.nan if temperature is None else temperature
     contact_matrix["md_threshold"] = md_threshold
     contact_matrix["p_floor"] = min(md_threshold, config.p_floor_max)
+
+    # probability threshold of the reference: the same cumulative rule applied to the reference matrix
+    # (logit rule); falls back to the training value if the reference probabilities are unavailable
+    if "rc_probability" in prior_matrix.columns:
+        rc_learned = contact_matrix["learned"].to_numpy(dtype=bool)
+        rc_sort = np.sort(prior_matrix["rc_probability"].to_numpy()[rc_learned])[::-1]
+        rc_norm = np.sum(rc_sort)
+        if rc_norm == 0:
+            rc_threshold = 1
+        else:
+            rc_threshold = rc_sort[np.min(np.where(np.cumsum(rc_sort) / rc_norm > config.p_to_learn)[0])]
+        contact_matrix["p_floor_rc"] = min(rc_threshold, config.p_floor_max)
+    else:
+        contact_matrix["p_floor_rc"] = contact_matrix["p_floor"]
 
     return contact_matrix
 
