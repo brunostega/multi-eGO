@@ -98,6 +98,15 @@ _args_dict_shared = {
         "mg prior if the reference prior is not attractive), so the H-bond geometry does not change; epsilon is "
         "learned as usual.",
     },
+    "--learn_local_pairs": {
+        "default": "all",
+        "type": str,
+        "choices": ["all", "no_phipsi", "none"],
+        "help": "Which local intramolecular pairs (4-5 bonds apart, written in [ pairs ]) are learned. "
+        "all (default): every local pair is learned (current behaviour); no_phipsi: not those whose distance "
+        "depends on a backbone phi/psi torsion (the backbone Ramachandran distribution is left to the dihedrals / "
+        "CMAPs); none: no local pair is learned. Pairs that are not learned keep the mg prior.",
+    },
     "--band_promotion": {
         "default": False,
         "action": "store_true",
@@ -344,6 +353,11 @@ def validate_args(args):
     scale = getattr(args, "scale", "epsilon0")
     if scale not in args_dict["--scale"]["choices"]:
         raise ValueError(f"--scale ({scale}) must be one of {args_dict['--scale']['choices']}")
+    learn_local = getattr(args, "learn_local_pairs", "all")
+    if learn_local not in args_dict["--learn_local_pairs"]["choices"]:
+        raise ValueError(
+            f"--learn_local_pairs ({learn_local}) must be one of {args_dict['--learn_local_pairs']['choices']}"
+        )
     hbond_learn = getattr(args, "hbond_learn", "learn")
     if hbond_learn not in args_dict["--hbond_learn"]["choices"]:
         raise ValueError(f"--hbond_learn ({hbond_learn}) must be one of {args_dict['--hbond_learn']['choices']}")

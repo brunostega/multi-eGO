@@ -766,6 +766,38 @@ def _add_c6_c12(df):
     df["c12"] = np.where(df["epsilon"] < 0.0, -df["epsilon"], 4 * df["epsilon"] * df["sigma"] ** 12)
 
 
+def local_frozen_mask(meGO_LJ, meGO_ensemble, mode):
+    """
+    Local intramolecular pairs (bond_distance <= max_bond_separation) that are not learned.
+
+    mode "none": every local pair; "no_phipsi": the local pairs whose distance depends on a backbone phi/psi
+    torsion (``bonded.phipsi_dependent_pairs``); "all": none. Rows removed from the learned set keep the mg prior
+    (the mg [ pairs ] have the lowest priority in ``pairs.make_pairs_exclusion_topology``).
+
+    Parameters
+    ----------
+    meGO_LJ : pd.DataFrame
+        Columns ai, aj, same_chain, bond_distance.
+    meGO_ensemble : MeGOEnsemble
+        Used for the bond graph (no_phipsi).
+    mode : str
+        "all", "no_phipsi" or "none".
+
+    Returns
+    -------
+    np.ndarray
+        Boolean mask aligned with meGO_LJ.
+    """
+    local = (meGO_LJ["same_chain"].astype(bool) & (meGO_LJ["bond_distance"] <= config.max_bond_separation)).to_numpy()
+    if mode == "all":
+        return np.zeros(len(meGO_LJ), dtype=bool)
+    if mode == "none":
+        return local
+    frozen_pairs = bonded.phipsi_dependent_pairs(meGO_ensemble)
+    keys = zip(meGO_LJ["ai"].astype(str), meGO_LJ["aj"].astype(str))
+    return local & np.fromiter((k in frozen_pairs for k in keys), dtype=bool, count=len(meGO_LJ))
+
+
 def suggest_epsilon(meGO_LJ):
     """
     epsilon on the default scale (epsilon0) equivalent to the temperature scale: kB T / mean(n_eff).
@@ -822,6 +854,13 @@ def generate_LJ(meGO_ensemble, train_dataset, parameters):
     st = time.time()
     _term.sub("Set sigma and epsilon")
     meGO_LJ = train_dataset[train_dataset["learned"] == 1].copy()
+
+    # local pairs (4 to max_bond_separation bonds, written in [ pairs ]): learn_local_pairs (as on openmm2)
+    local_mode = getattr(parameters, "learn_local_pairs", "all")
+    if local_mode != "all":
+        frozen_local = local_frozen_mask(meGO_LJ, meGO_ensemble, local_mode)
+        _term.note(f"learn_local_pairs {local_mode}: {int(frozen_local.sum())} local pairs keep the mg prior")
+        meGO_LJ = meGO_LJ.loc[~frozen_local]
 
     scale_note = ""
     if getattr(parameters, "scale", "epsilon0") == "temperature":
