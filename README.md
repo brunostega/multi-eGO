@@ -223,7 +223,14 @@ mego --system SYSTEM_NAME --egos production --epsilon 0.3 --train md_ensemble
 python multiego.py --system SYSTEM_NAME --egos production --epsilon 0.3 --train md_ensemble
 ```
 
-`--epsilon` sets the maximum interaction energy (in kJ/mol) for any learned contact pair; 0.3 kJ/mol is a reasonable starting value for most proteins.
+`--epsilon` sets the largest energy (in kJ/mol) that the reweighting adds on top of the prior interaction of a contact pair; 0.3 kJ/mol is a reasonable starting value for most proteins. A learned contact becomes attractive only if its epsilon exceeds `epsilon_min` (0.07 kJ/mol).
+
+The reweighting rule can be tuned with two options, on the command line or in the config file:
+
+- `scale: epsilon0` (default) adds `epsilon * ln(p_MD/P) / |ln p_floor|` to the prior epsilon; `scale: epsilon0_minus_min` uses `epsilon - epsilon_min` instead of `epsilon` (the previous rule).
+- `train_cap` (off by default) caps a learned epsilon at the energy its training probability alone would give (the previous rule).
+
+`scale: epsilon0_minus_min` together with `train_cap` reproduces the previous rule.
 
 Output is written to `outputs/SYSTEM_NAME/production_#/`. Copy `ffnonbonded.itp` and `topol_mego.top` to your simulation directory as before, and run using `ff_aa.mdp` as the production mdp file.
 

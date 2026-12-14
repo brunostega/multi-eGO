@@ -55,6 +55,22 @@ _args_dict_shared = {
         "type": str,
         "help": "Configuration file for the system",
     },
+    "--scale": {
+        "type": str,
+        "default": "epsilon0",
+        "choices": ["epsilon0", "epsilon0_minus_min"],
+        "help": "Energy scale of the reweighting. 'epsilon0' (default): the energy added on top of the prior "
+        "is epsilon * ln(p_MD / P) / |ln p_floor|, so the largest addition is epsilon. 'epsilon0_minus_min': "
+        "the previous rule, with epsilon - epsilon_min in place of epsilon. epsilon_min remains the "
+        "smallest attractive epsilon in both.",
+    },
+    "--train_cap": {
+        "default": False,
+        "action": "store_true",
+        "help": "Cap a learned attractive epsilon at the training-only energy "
+        "epsilon_min + E + s * ln(p_MD) (E the energy scale, s = E / |ln p_floor|), unless the prior is "
+        "already above it. Off by default.",
+    },
     "--no_coil_cmap": {
         "default": False,
         "action": "store_true",
@@ -261,10 +277,18 @@ def validate_args(args):
                 raise ValueError("No epsilon value found! Please provide an epsilon value.")
             raise ValueError(f"Empty values for required keys in {ref}.\nMissing {empty_required_keys}")
 
-        if ref["epsilon"] < config.epsilon_min:
+        scale = getattr(args, "scale", "epsilon0")
+        if scale == "epsilon0_minus_min" and ref["epsilon"] < config.epsilon_min:
             raise ValueError(
-                f"--epsilon ({ref['epsilon']}) must be greater-equal than epsilon_min ({config.epsilon_min})"
+                f"--epsilon ({ref['epsilon']}) must be greater-equal than epsilon_min ({config.epsilon_min}) "
+                "with scale epsilon0_minus_min"
             )
+        if ref["epsilon"] <= 0:
+            raise ValueError(f"--epsilon ({ref['epsilon']}) must be positive")
+
+    scale = getattr(args, "scale", "epsilon0")
+    if scale not in args_dict["--scale"]["choices"]:
+        raise ValueError(f"--scale ({scale}) must be one of {args_dict['--scale']['choices']}")
 
     if args.symmetry_file and args.symmetry:
         raise ValueError("Both symmetry file and symmetry list provided. Please provide only one.")

@@ -134,7 +134,7 @@ class TestCreateLinearizedMask:
 
 
 class TestSetSigEpsilon:
-    """Prior-anchored single-scale rule:
+    """Previous rule (scale epsilon0_minus_min, train_cap):
     eps = min(eps_p + s ln(p / max(p_rc, p_floor)), max(eps0, eps_p)), s = (eps0 - eps_min)/|ln p_floor|."""
 
     EPS_MIN = 0.07
@@ -146,7 +146,8 @@ class TestSetSigEpsilon:
         self.set_sig_epsilon = set_sig_epsilon
 
     def _run(self, **kw):
-        return self.set_sig_epsilon(_lj_row(**kw).copy(), _make_args())
+        # the previous rule: scale epsilon0_minus_min with the training cap
+        return self.set_sig_epsilon(_lj_row(**kw).copy(), _make_args(scale="epsilon0_minus_min", train_cap=True))
 
     def _s(self, eps0, p_floor):
         return (eps0 - self.EPS_MIN) / abs(np.log(p_floor))
@@ -346,6 +347,68 @@ class TestSetSigEpsilon:
 # ===========================================================================
 # contacts.initialize_molecular_contacts
 # ===========================================================================
+
+
+class TestReweightingScale:
+    """Default rule: E = epsilon_0 added on top of the prior, no cap; epsilon_min is only the attractive threshold."""
+
+    EPS_MIN = 0.07
+
+    @pytest.fixture(autouse=True)
+    def load_module(self, stub_deps):
+        from multiego.lj import set_sig_epsilon
+
+        self.set_sig_epsilon = set_sig_epsilon
+
+    def _run(self, args=None, **kw):
+        return self.set_sig_epsilon(_lj_row(**kw).copy(), args or _make_args())
+
+    def test_default_scale_is_epsilon0(self):
+        p, prc, fl, e0 = 0.2, 0.01, 0.001, 0.3
+        res = self._run(probability=p, rc_probability=prc, md_threshold=fl, p_floor=fl, epsilon_0=e0)
+        assert abs(res.iloc[0]["epsilon"] - e0 * np.log(p / prc) / abs(np.log(fl))) < 1e-12
+
+    def test_largest_addition_is_epsilon0(self):
+        fl, e0 = 0.001, 0.3
+        res = self._run(
+            probability=1.0, rc_probability=0.0, md_threshold=fl, p_floor=fl, epsilon_0=e0, epsilon_prior=0.1
+        )
+        assert abs(res.iloc[0]["epsilon"] - (0.1 + e0)) < 1e-12
+
+    def test_no_cap_by_default(self):
+        """The previous rule caps this pair at eps_train; the default does not."""
+        kw = dict(
+            probability=0.01, rc_probability=1e-6, md_threshold=5e-4, p_floor=5e-4, epsilon_prior=0.1, epsilon_0=0.28
+        )
+        e_lin = 0.1 + 0.28 * np.log(0.01 / 5e-4) / abs(np.log(5e-4))
+        assert abs(self._run(**kw).iloc[0]["epsilon"] - e_lin) < 1e-12
+        capped = self._run(_make_args(train_cap=True), **kw).iloc[0]["epsilon"]
+        assert capped < e_lin - 1e-6
+
+    def test_legacy_scale(self):
+        p, prc, fl, e0 = 0.2, 0.01, 0.001, 0.3
+        res = self._run(
+            _make_args(scale="epsilon0_minus_min"),
+            probability=p,
+            rc_probability=prc,
+            md_threshold=fl,
+            p_floor=fl,
+            epsilon_0=e0,
+        )
+        assert abs(res.iloc[0]["epsilon"] - (e0 - self.EPS_MIN) * np.log(p / prc) / abs(np.log(fl))) < 1e-12
+
+    def test_epsilon_min_is_attractive_threshold(self):
+        """A prior-repulsive pair whose eps_lin stays below epsilon_min keeps the prior."""
+        fl, e0 = 0.001, 0.3
+        p = 0.01 * np.exp(0.05 / (e0 / abs(np.log(fl))))  # eps_lin = 0.05
+        res = self._run(
+            probability=p, rc_probability=0.01, md_threshold=fl, p_floor=fl, epsilon_0=e0, epsilon_prior=-2e-6
+        )
+        assert res.iloc[0]["learned"] == 0
+
+    def test_unknown_scale_raises(self):
+        with pytest.raises(ValueError, match="scale"):
+            self._run(_make_args(scale="bogus"))
 
 
 class TestInitializeMolecularContacts:
@@ -679,11 +742,26 @@ class TestValidateArgs:
             self.validate(_make_args(system="GB1", egos=None, input_refs=[]))
 
     def test_epsilon_below_epsilon_min_exits(self):
-        """ref epsilon below config.epsilon_min (0.07) must raise ValueError."""
+        """With the previous scale, ref epsilon below config.epsilon_min (0.07) must raise ValueError."""
         ref = self._valid_ref()
         ref["epsilon"] = 0.01  # below the default config.epsilon_min of 0.07
         with pytest.raises(ValueError, match="epsilon_min"):
+            self.validate(_make_args(system="GB1", egos="production", input_refs=[ref], scale="epsilon0_minus_min"))
+
+    def test_small_epsilon_allowed_with_default_scale(self):
+        ref = self._valid_ref()
+        ref["epsilon"] = 0.05
+        self.validate(_make_args(system="GB1", egos="production", input_refs=[ref]))
+
+    def test_nonpositive_epsilon_exits(self):
+        ref = self._valid_ref()
+        ref["epsilon"] = -0.1
+        with pytest.raises(ValueError, match="positive"):
             self.validate(_make_args(system="GB1", egos="production", input_refs=[ref]))
+
+    def test_unknown_scale_exits(self):
+        with pytest.raises(ValueError, match="scale"):
+            self.validate(_make_args(system="GB1", egos="production", input_refs=[self._valid_ref()], scale="bogus"))
 
     def test_missing_required_ref_key_raises(self):
         bad_ref = {"epsilon": 0.3, "train": ["md"], "reference": "ref"}
