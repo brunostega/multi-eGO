@@ -7,6 +7,7 @@ Covers:
 - lj.set_sig_epsilon
 - lj.compute_n_eff, lj.suggest_epsilon
 - lj.logit_change
+- lj.hbond_triplet_mask
 - contacts.initialize_molecular_contacts
 - contacts._path_to_matrix_name
 - contacts.check_intra_domain_complementarity
@@ -616,6 +617,69 @@ class TestLogit:
         assert len(res) == 1 and res.iloc[0]["learned"] == 1 and abs(res.iloc[0]["epsilon"] - self.EPS_MIN) < 1e-9
 
 
+class TestHbondLearn:
+    """hbond_learn fixed: attractive backbone H-O, N-O, C-H keep the prior sigma; epsilon learned as usual."""
+
+    R6 = 2 ** (1 / 6)
+
+    @pytest.fixture(autouse=True)
+    def load_module(self, stub_deps):
+        from multiego.lj import set_sig_epsilon, hbond_triplet_mask
+
+        self.set_sig_epsilon = set_sig_epsilon
+        self.mask = hbond_triplet_mask
+
+    def _row(self, ai, aj, **kw):
+        base = dict(probability=0.9, rc_probability=0.01, md_threshold=1e-3, p_floor=1e-3, distance=0.17)
+        base.update(kw)
+        row = _lj_row(**base)
+        row["ai"], row["aj"] = ai, aj
+        return row
+
+    def test_mask(self):
+        df = pd.concat(
+            [
+                self._row("H_P_5", "O_P_1"),
+                self._row("O_P_1", "N_P_5"),
+                self._row("C_P_1", "H_P_5"),
+                self._row("H_P_5", "O1_P_9"),
+                self._row("CA_P_1", "O_P_5"),
+                self._row("H_P_5", "H_P_9"),
+                self._row("N_P_5", "C_P_1"),
+            ],
+            ignore_index=True,
+        )
+        assert self.mask(df).tolist() == [True, True, True, True, False, False, False]
+
+    def test_default_learns_distance(self):
+        res = self.set_sig_epsilon(
+            self._row("H_P_5", "O_P_1", epsilon_prior=0.15, sigma_prior=0.19 / self.R6), _make_args()
+        )
+        assert abs(res.iloc[0]["sigma"] - 0.17 / self.R6) < 1e-12
+
+    def test_fixed_keeps_prior_sigma_and_learns_epsilon(self):
+        kw = dict(epsilon_prior=0.15, sigma_prior=0.19 / self.R6)
+        a = self.set_sig_epsilon(self._row("H_P_5", "O_P_1", **kw), _make_args()).iloc[0]
+        b = self.set_sig_epsilon(self._row("H_P_5", "O_P_1", **kw), _make_args(hbond_learn="fixed")).iloc[0]
+        assert abs(b["sigma"] - 0.19 / self.R6) < 1e-12
+        assert b["epsilon"] == a["epsilon"] and b["learned"] == 1
+
+    def test_fixed_falls_back_to_mg_sigma(self):
+        row = self._row("C_P_1", "H_P_5", epsilon_prior=-1e-7, sigma_prior=0.1, mg_epsilon=1.7, mg_sigma=0.30 / self.R6)
+        res = self.set_sig_epsilon(row, _make_args(hbond_learn="fixed"))
+        assert res.iloc[0]["epsilon"] > 0 and abs(res.iloc[0]["sigma"] - 0.30 / self.R6) < 1e-12
+
+    def test_fixed_without_attractive_prior_learns_distance(self):
+        row = self._row("N_P_5", "O_P_1", epsilon_prior=-1e-7, sigma_prior=0.1, mg_epsilon=-1e-7, mg_sigma=0.1)
+        res = self.set_sig_epsilon(row, _make_args(hbond_learn="fixed"))
+        assert res.iloc[0]["epsilon"] > 0 and abs(res.iloc[0]["sigma"] - 0.17 / self.R6) < 1e-12
+
+    def test_fixed_leaves_other_pairs(self):
+        row = self._row("CA_P_1", "O_P_5", epsilon_prior=0.15, sigma_prior=0.35)
+        res = self.set_sig_epsilon(row, _make_args(hbond_learn="fixed"))
+        assert abs(res.iloc[0]["sigma"] - 0.17 / self.R6) < 1e-12
+
+
 class TestBandPromotion:
     """band_promotion: contacts with 0 < eps_lin <= epsilon_min promoted to epsilon_min down to eps_t."""
 
@@ -1055,6 +1119,12 @@ class TestValidateArgs:
                 _make_args(
                     system="GB1", egos="production", scale="temperature", input_refs=[dict(ref, temperature=-1.0)]
                 )
+            )
+
+    def test_unknown_hbond_learn_exits(self):
+        with pytest.raises(ValueError, match="hbond_learn"):
+            self.validate(
+                _make_args(system="GB1", egos="production", hbond_learn="frozen", input_refs=[self._valid_ref()])
             )
 
     def test_epsilon_scale_still_needs_epsilon(self):

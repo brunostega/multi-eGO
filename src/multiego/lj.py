@@ -160,6 +160,33 @@ def logit_change(p_md, p_rc, t_md, t_rc):
     return logit(pm) - logit(pr)
 
 
+# backbone H-bond triplet: H...O, N...O and C...H (atom names; O1/O2 are the C-terminal oxygens)
+HBOND_ACCEPTORS = ("O", "O1", "O2")
+HBOND_TRIPLET = [("H", HBOND_ACCEPTORS), ("N", HBOND_ACCEPTORS), ("C", ("H",))]
+
+
+def hbond_triplet_mask(meGO_LJ):
+    """
+    Rows that are backbone H-bond triplet pairs: H-O, N-O or C-H, in either order (atom names from ai / aj).
+
+    Parameters
+    ----------
+    meGO_LJ : pd.DataFrame
+        Columns ai, aj (sbtype names <atom name>_<molecule>_<residue>).
+
+    Returns
+    -------
+    pd.Series
+        Boolean mask aligned with meGO_LJ.
+    """
+    n_i = meGO_LJ["ai"].astype(str).str.split("_", n=1).str[0]
+    n_j = meGO_LJ["aj"].astype(str).str.split("_", n=1).str[0]
+    mask = pd.Series(False, index=meGO_LJ.index)
+    for a, partners in HBOND_TRIPLET:
+        mask |= ((n_i == a) & n_j.isin(partners)) | ((n_j == a) & n_i.isin(partners))
+    return mask
+
+
 def set_sig_epsilon(meGO_LJ, parameters):
     """
     Set sigma and epsilon for all LJ interactions from the training and reference probabilities.
@@ -205,6 +232,8 @@ def set_sig_epsilon(meGO_LJ, parameters):
            epsilon = eps_lin                                (default)
            epsilon = min(eps_lin, max(eps_p, eps_train))    (train_cap)
            sigma = distance / 2^(1/6)
+           (hbond_learn fixed: backbone H-O, N-O and C-H keep sigma_prior, or mg_sigma if the prior is not
+            attractive, or distance / 2^(1/6) if neither is attractive)
     2. Prior attractive (epsilon_prior > 0) depleted to eps_lin <= epsilon_min:
            bare wall, c12 = rep
     3. Prior repulsive (epsilon_prior <= 0) depleted by dE = s * ln(P / probability) > epsilon_min:
@@ -244,7 +273,8 @@ def set_sig_epsilon(meGO_LJ, parameters):
     parameters : argparse.Namespace
         Parsed arguments: ``scale`` ("epsilon0", "epsilon0_minus_min" or "temperature", default "epsilon0"),
         ``logit`` (default False), ``p_rc_th`` (used in contacts), ``train_cap`` (default False) and
-        ``band_promotion`` (default False); ``epsilon_min`` is read from ``config``.
+        ``band_promotion`` (default False), ``hbond_learn`` ("learn" or "fixed", default "learn");
+        ``epsilon_min`` is read from ``config``.
 
     Returns
     -------
@@ -314,7 +344,22 @@ def set_sig_epsilon(meGO_LJ, parameters):
     att = above_md & (eps_lin > eps_min)
     eps_att = np.minimum(eps_lin, np.maximum(eps_p, eps_train)) if train_cap else eps_lin
     meGO_LJ.loc[att, "epsilon"] = eps_att[att]
-    meGO_LJ.loc[att, "sigma"] = (meGO_LJ["distance"] / 2.0 ** (1.0 / 6.0))[att]
+    sigma_att = meGO_LJ["distance"] / 2.0 ** (1.0 / 6.0)
+    if getattr(parameters, "hbond_learn", "learn") == "fixed":
+        # H-bond triplet keeps the prior geometry: sigma of the prior, or of the mg prior if the prior is not attractive
+        tri = hbond_triplet_mask(meGO_LJ)
+        sig_mg = meGO_LJ["mg_sigma"].where(meGO_LJ["mg_epsilon"] > 0)
+        sig_fix = meGO_LJ["sigma_prior"].where(meGO_LJ["epsilon_prior"] > 0, sig_mg)
+        use = att & tri & sig_fix.notna()
+        sigma_att = sigma_att.where(~use, sig_fix)
+        n_tri = int((att & tri).sum())
+        if n_tri:
+            n_prior = int((use & (meGO_LJ["epsilon_prior"] > 0)).sum())
+            _term.note(
+                f"hbond_learn fixed: {n_tri} attractive H-bond triplet pairs, sigma from the prior for {n_prior}, "
+                f"from the mg prior for {int(use.sum()) - n_prior}, from the training for {n_tri - int(use.sum())}"
+            )
+    meGO_LJ.loc[att, "sigma"] = sigma_att[att]
     meGO_LJ.loc[att, "learned"] = 1
 
     # 2. prior attractive depleted below epsilon_min: bare wall

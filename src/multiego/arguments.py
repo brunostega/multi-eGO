@@ -89,6 +89,15 @@ _args_dict_shared = {
         "all 0). t_RC floors the reference probability and sets the normalisation (|ln t_RC|, or |logit(t_RC)| "
         "with logit). Off by default: t_RC = t_MD, the training threshold.",
     },
+    "--hbond_learn": {
+        "type": str,
+        "default": "learn",
+        "choices": ["learn", "fixed"],
+        "help": "Distance of the backbone H-bond triplet pairs (H-O, N-O, C-H) when learned as attractive. 'learn' "
+        "(default): sigma from the training distance, as for every pair. 'fixed': sigma of the prior (or of the "
+        "mg prior if the reference prior is not attractive), so the H-bond geometry does not change; epsilon is "
+        "learned as usual.",
+    },
     "--band_promotion": {
         "default": False,
         "action": "store_true",
@@ -335,6 +344,9 @@ def validate_args(args):
     scale = getattr(args, "scale", "epsilon0")
     if scale not in args_dict["--scale"]["choices"]:
         raise ValueError(f"--scale ({scale}) must be one of {args_dict['--scale']['choices']}")
+    hbond_learn = getattr(args, "hbond_learn", "learn")
+    if hbond_learn not in args_dict["--hbond_learn"]["choices"]:
+        raise ValueError(f"--hbond_learn ({hbond_learn}) must be one of {args_dict['--hbond_learn']['choices']}")
 
     if args.symmetry_file and args.symmetry:
         raise ValueError("Both symmetry file and symmetry list provided. Please provide only one.")
