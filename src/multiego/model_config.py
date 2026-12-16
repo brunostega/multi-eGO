@@ -24,6 +24,9 @@ class ModelConfig:
             used by ``lj.set_sig_epsilon``. It only matters for (near-)binary trainings such as a
             static structure, where ``md_threshold`` -> 1 would make the energy scale diverge.
             Must be in (0, 1).
+        local_torsion_span: learn_local_pairs torsion: largest number of consecutive residues whose
+            torsions may set the distance of a class B pair (local correlation); pairs controlled by
+            longer stretches are class C (normal learning). 3 keeps the i -> i+4 helical H-bond local.
     """
 
     max_bond_separation: int = 5
@@ -32,6 +35,7 @@ class ModelConfig:
     p_to_learn: float = 0.9995
     learn_tolerance: float = 0.01
     p_floor_max: float = 0.5
+    local_torsion_span: int = 3
 
     def __post_init__(self):
         assert self.max_bond_separation >= self.bond14_separation, (

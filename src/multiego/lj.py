@@ -64,7 +64,7 @@ def create_linearized_mask(
     return mask
 
 
-def compute_n_eff(train_dataset):
+def compute_n_eff(train_dataset, group_keys=None):
     """
     Mean number of atom contacts formed when a residue pair is in contact (nesting assumption).
 
@@ -83,11 +83,17 @@ def compute_n_eff(train_dataset):
     The correction of a residue contact is then shared among its atom pairs, each receiving
     kB T / n_eff (scale temperature, see set_sig_epsilon).
 
+    With ``group_keys`` the atom pairs are grouped by these keys instead of by residue pair (still within
+    one training matrix): used by learn_local_pairs torsion, where the class B pairs of one torsion window
+    share one correction (see ``local_torsion_classes``).
+
     Parameters
     ----------
     train_dataset : pd.DataFrame
         Columns ai, aj (sbtype names ending in _<resnum>), molecule_name_ai, molecule_name_aj,
         same_chain, source, reference, probability, rc_probability, md_threshold, learned.
+    group_keys : array-like, optional
+        One hashable key per row replacing the residue pair.
 
     Returns
     -------
@@ -96,17 +102,18 @@ def compute_n_eff(train_dataset):
     """
     if train_dataset.empty:
         return np.array([], dtype=float)
-    res_i = train_dataset["ai"].astype(str).str.rsplit("_", n=1).str[1].astype(int).to_numpy()
-    res_j = train_dataset["aj"].astype(str).str.rsplit("_", n=1).str[1].astype(int).to_numpy()
     keys = [
         train_dataset["source"].astype(str).to_numpy(),
         train_dataset["reference"].astype(str).to_numpy(),
         train_dataset["same_chain"].fillna(False).astype(bool).to_numpy(),
         train_dataset["molecule_name_ai"].astype(str).to_numpy(),
         train_dataset["molecule_name_aj"].astype(str).to_numpy(),
-        res_i,
-        res_j,
     ]
+    if group_keys is None:
+        keys.append(train_dataset["ai"].astype(str).str.rsplit("_", n=1).str[1].astype(int).to_numpy())
+        keys.append(train_dataset["aj"].astype(str).str.rsplit("_", n=1).str[1].astype(int).to_numpy())
+    else:
+        keys.append(pd.Series(list(group_keys), index=train_dataset.index).astype(str).to_numpy())
     group = pd.Series(pd.MultiIndex.from_arrays(keys).factorize()[0])
 
     p_md = train_dataset["probability"].fillna(0.0).to_numpy(dtype=float)
@@ -226,6 +233,11 @@ def set_sig_epsilon(meGO_LJ, parameters):
     so no atom pair gains more than kB T. Everything else (log ratio, P, thresholds, walls, train_cap,
     band_promotion) is the same as for the epsilon scales.
 
+    learn_local_pairs torsion, class B pairs (column ``local_class``): E is shared over the torsion window
+    instead of the residue pair, E_B = kB T / max(n_eff_window, 1) (temperature) or
+    E * max(n_eff, 1) / max(n_eff_window, 1) (epsilon scales), and only the energy is learned (sigma of
+    the prior). Class rigid / A pairs are not passed here (they keep the mg prior).
+
     Only contacts with probability >= md_threshold are learned; the others keep the prior.
 
     1. Attractive, eps_lin > epsilon_min:
@@ -233,7 +245,8 @@ def set_sig_epsilon(meGO_LJ, parameters):
            epsilon = min(eps_lin, max(eps_p, eps_train))    (train_cap)
            sigma = distance / 2^(1/6)
            (hbond_learn fixed: backbone H-O, N-O and C-H keep sigma_prior, or mg_sigma if the prior is not
-            attractive, or distance / 2^(1/6) if neither is attractive)
+            attractive, or distance / 2^(1/6) if neither is attractive; the same for the class B pairs of
+            learn_local_pairs torsion)
     2. Prior attractive (epsilon_prior > 0) depleted to eps_lin <= epsilon_min:
            bare wall, c12 = rep
     3. Prior repulsive (epsilon_prior <= 0) depleted by dE = s * ln(P / probability) > epsilon_min:
@@ -303,6 +316,18 @@ def set_sig_epsilon(meGO_LJ, parameters):
         eps_top = eps_min + E
     else:
         raise ValueError(f"Unknown reweighting scale: {scale}")
+    # learn_local_pairs torsion, class B: the correction is shared over the pairs of the torsion window
+    local_b = (
+        meGO_LJ["local_class"].eq("B") if "local_class" in meGO_LJ.columns else pd.Series(False, index=meGO_LJ.index)
+    )
+    if local_b.any():
+        n_w = np.fmax(meGO_LJ["n_eff_window"], 1.0)
+        if scale == "temperature":
+            E_b = KB_KJ_MOL_K * meGO_LJ["temperature"] / n_w
+        else:
+            E_b = E * np.fmax(meGO_LJ["n_eff"], 1.0) / n_w
+        E = pd.Series(E, index=meGO_LJ.index).where(~local_b, E_b)
+        eps_top = eps_min + E
     above_md = meGO_LJ["probability"] >= meGO_LJ["md_threshold"]
     # thresholds: t_MD for the training probability, t_RC for the reference probability and the normalisation
     # (t_RC = t_MD unless p_rc_th, see contacts.initialize_molecular_contacts)
@@ -358,6 +383,18 @@ def set_sig_epsilon(meGO_LJ, parameters):
             _term.note(
                 f"hbond_learn fixed: {n_tri} attractive H-bond triplet pairs, sigma from the prior for {n_prior}, "
                 f"from the mg prior for {int(use.sum()) - n_prior}, from the training for {n_tri - int(use.sum())}"
+            )
+    if local_b.any():
+        # learn_local_pairs torsion, class B: energy only, sigma of the prior (or of the mg prior)
+        sig_mg = meGO_LJ["mg_sigma"].where(meGO_LJ["mg_epsilon"] > 0)
+        sig_fix = meGO_LJ["sigma_prior"].where(meGO_LJ["epsilon_prior"] > 0, sig_mg)
+        use = att & local_b & sig_fix.notna()
+        sigma_att = sigma_att.where(~use, sig_fix)
+        n_b = int((att & local_b).sum())
+        if n_b:
+            _term.note(
+                f"learn_local_pairs torsion: {n_b} attractive class B pairs, sigma of the (mg) prior for "
+                f"{int(use.sum())}, from the training for {n_b - int(use.sum())} (no attractive prior)"
             )
     meGO_LJ.loc[att, "sigma"] = sigma_att[att]
     meGO_LJ.loc[att, "learned"] = 1
@@ -771,7 +808,8 @@ def local_frozen_mask(meGO_LJ, meGO_ensemble, mode):
     Local intramolecular pairs (bond_distance <= max_bond_separation) that are not learned.
 
     mode "none": every local pair; "no_phipsi": the local pairs whose distance depends on a backbone phi/psi
-    torsion (``bonded.phipsi_dependent_pairs``); "all": none. Rows removed from the learned set keep the mg prior
+    torsion (``bonded.phipsi_dependent_pairs``); "all": none. ("torsion" is handled by
+    ``local_torsion_classes``.) Rows removed from the learned set keep the mg prior
     (the mg [ pairs ] have the lowest priority in ``pairs.make_pairs_exclusion_topology``).
 
     Parameters
@@ -796,6 +834,71 @@ def local_frozen_mask(meGO_LJ, meGO_ensemble, mode):
     frozen_pairs = bonded.phipsi_dependent_pairs(meGO_ensemble)
     keys = zip(meGO_LJ["ai"].astype(str), meGO_LJ["aj"].astype(str))
     return local & np.fromiter((k in frozen_pairs for k in keys), dtype=bool, count=len(meGO_LJ))
+
+
+def local_torsion_classes(meGO_LJ, meGO_ensemble):
+    """
+    learn_local_pairs torsion: classify the intramolecular pairs by the torsions that set their distance.
+
+    Classes from ``bonded.torsion_pair_classes`` (at any bond distance):
+
+    * rigid and A (distance fixed, or set by the torsions of one residue within its CMAP window): not
+      learned, they keep the mg prior (removed from the learned set);
+    * B (set by the torsions of 2..``config.local_torsion_span`` consecutive residues): learned with the
+      energy only (sigma of the prior, see ``set_sig_epsilon``), the correction shared over the pairs of
+      the same torsion window: column ``n_eff_window`` (``compute_n_eff`` grouped by window);
+    * C: learned as any other contact.
+
+    Parameters
+    ----------
+    meGO_LJ : pd.DataFrame
+        Rows to be learned (ai, aj, same_chain, bond_distance, source, reference, probability,
+        rc_probability, md_threshold, learned, molecule names).
+    meGO_ensemble : MeGOEnsemble
+        Topology and bond graph.
+
+    Returns
+    -------
+    (pd.DataFrame, str)
+        Rows still learned, with ``local_class`` ("B", "C") and ``n_eff_window`` (class B only), and a
+        summary for the terminal and meGO.log.
+    """
+    classes = bonded.torsion_pair_classes(meGO_ensemble)
+    same = meGO_LJ["same_chain"].astype(bool).to_numpy()
+    keys = list(zip(meGO_LJ["ai"].astype(str), meGO_LJ["aj"].astype(str)))
+    cls = np.array([classes.get(k, ("C", None))[0] if sc else "C" for k, sc in zip(keys, same)], dtype=object)
+    mol = meGO_LJ["molecule_name_ai"].astype(str).to_numpy()
+    window = np.array(
+        [
+            f"{m}:{w[0]}-{w[1]}" if (sc and (w := classes.get(k, ("C", None))[1]) is not None) else ""
+            for k, sc, m in zip(keys, same, mol)
+        ],
+        dtype=object,
+    )
+    local = (same & (meGO_LJ["bond_distance"] <= config.max_bond_separation)).to_numpy()
+
+    counts = {c: (int(((cls == c) & local).sum()), int(((cls == c) & ~local).sum())) for c in ("rigid", "A", "B", "C")}
+    frozen = (cls == "rigid") | (cls == "A")
+    meGO_LJ = meGO_LJ.copy()
+    meGO_LJ["local_class"] = cls
+    meGO_LJ["n_eff_window"] = np.nan
+    is_b = cls == "B"
+    if is_b.any():
+        meGO_LJ.loc[is_b, "n_eff_window"] = compute_n_eff(meGO_LJ.loc[is_b], group_keys=window[is_b])
+    meGO_LJ = meGO_LJ.loc[~frozen]
+
+    b = meGO_LJ.loc[meGO_LJ["local_class"] == "B"]
+    n_win = len(set(window[is_b]))
+    note = (
+        f" - learn_local_pairs torsion (span <= {config.local_torsion_span} residues), pairs at <= "
+        f"{config.max_bond_separation} / > {config.max_bond_separation} bonds: "
+        f"rigid {counts['rigid'][0]} / {counts['rigid'][1]} and A {counts['A'][0]} / {counts['A'][1]} keep the mg "
+        f"prior; B {counts['B'][0]} / {counts['B'][1]} learned (energy only, {n_win} torsion windows, "
+        f"mean n_eff window {np.nanmean(np.fmax(b['n_eff_window'], 1.0)) if len(b) else float('nan'):.2f} vs "
+        f"residue pair {np.nanmean(np.fmax(b['n_eff'], 1.0)) if len(b) and 'n_eff' in b else float('nan'):.2f}); "
+        f"C {counts['C'][0]} / {counts['C'][1]} learned normally\n"
+    )
+    return meGO_LJ, note
 
 
 def suggest_epsilon(meGO_LJ):
@@ -857,12 +960,15 @@ def generate_LJ(meGO_ensemble, train_dataset, parameters):
 
     # local pairs (4 to max_bond_separation bonds, written in [ pairs ]): learn_local_pairs (as on openmm2)
     local_mode = getattr(parameters, "learn_local_pairs", "all")
-    if local_mode != "all":
+    local_note = ""
+    if local_mode == "torsion":
+        meGO_LJ, local_note = local_torsion_classes(meGO_LJ, meGO_ensemble)
+    elif local_mode != "all":
         frozen_local = local_frozen_mask(meGO_LJ, meGO_ensemble, local_mode)
         _term.note(f"learn_local_pairs {local_mode}: {int(frozen_local.sum())} local pairs keep the mg prior")
         meGO_LJ = meGO_LJ.loc[~frozen_local]
 
-    scale_note = ""
+    scale_note = local_note
     if getattr(parameters, "scale", "epsilon0") == "temperature":
         scale_note += suggest_epsilon(meGO_LJ)
     if getattr(parameters, "logit", False) or getattr(parameters, "p_rc_th", False):

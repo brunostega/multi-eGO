@@ -475,3 +475,118 @@ def phipsi_dependent_pairs(meGO_ensemble, max_distance=config.max_bond_separatio
                     out.add((sb[src], sb[dst]))
                     out.add((sb[dst], sb[src]))
     return out
+
+
+# Bonds treated as fixed (planar) for learn_local_pairs torsion, besides ring bonds and the peptide C-N:
+# side-chain amide C-N and guanidinium bonds (residue name, atom name, atom name).
+PLANAR_SIDECHAIN_BONDS = {
+    ("ASN", "CG", "ND2"),
+    ("GLN", "CD", "NE2"),
+    ("ARG", "NE", "CZ"),
+    ("ARG", "CZ", "NH1"),
+    ("ARG", "CZ", "NH2"),
+}
+
+
+def torsion_pair_classes(meGO_ensemble, max_span=config.local_torsion_span):
+    """
+    Classify intramolecular atom pairs by the torsions that set their distance (learn_local_pairs torsion).
+
+    For atoms a, b of one molecule, T(a, b) is the set of bonds u-v that
+      * separate a from b (bridges of the bond graph: ring bonds, and bonds on a cycle such as a
+        disulfide loop, are not free),
+      * can rotate: not the peptide C(i)-N(i+1), not a planar side-chain amide / guanidinium bond
+        (``PLANAR_SIDECHAIN_BONDS``),
+      * do not end at a or b (interior bonds of the a-b path).
+    Each bond in T(a, b) belongs to one residue k: phi_k (N-CA), psi_k (CA-C) or a side-chain torsion
+    chi_k. R(a, b) is the set of those residues and span = max(R) - min(R) + 1.
+
+    Classes (1-4 pairs, 3 bonds or fewer, are bonded and not classified):
+
+    * ``rigid``: T(a, b) is empty; the distance is fixed by bonds, angles and planar groups.
+    * ``A``: all of T(a, b) belongs to one residue k and both atoms lie in residues k-1..k+1 (the
+      window the residue's CMAP / side-chain terms are fitted in): an extra single-residue torsion term.
+    * ``B``: span <= ``max_span``: correlations between the torsions of a few consecutive residues
+      (turns, helix nucleation, side chain - neighbour backbone). ``window`` = (min(R), max(R)).
+    * ``C``: anything else (span > max_span, or a path through a cycle that spans more than one
+      residue). Pairs more than max_span + 1 residues apart are always C and are not returned.
+
+    Parameters
+    ----------
+    meGO_ensemble : MeGOEnsemble
+        ``topology_dataframe`` (molecule_name, number, sb_type, name, resnum, resname) and ``bond_pairs``.
+    max_span : int
+        Largest torsion span of a class B pair.
+
+    Returns
+    -------
+    dict
+        {(sb_type_a, sb_type_b): (class, window)} for both orders, for the pairs with
+        |resnum_a - resnum_b| <= max_span + 1 and more than 3 bonds apart; window is (min(R), max(R)) or None.
+    """
+    top = meGO_ensemble.topology_dataframe
+    out = {}
+    for molecule, bond_pair in meGO_ensemble.bond_pairs.items():
+        if not bond_pair:
+            continue
+        sel = top.loc[top["molecule_name"] == molecule]
+        number = sel["number"].astype(str).to_numpy()
+        sb = dict(zip(number, sel["sb_type"].astype(str)))
+        name = dict(zip(number, sel["name"].astype(str)))
+        resnum = dict(zip(number, sel["resnum"].astype(int)))
+        resname = dict(zip(number, sel["resname"].astype(str))) if "resname" in sel else {}
+
+        G = nx.Graph()
+        G.add_edges_from((str(u), str(v)) for u, v in bond_pair)
+        bridges = {frozenset(e) for e in nx.bridges(G)}
+        # bonds on a cycle that spans more than one residue (e.g. a disulfide loop)
+        long_cycle = set()
+        for comp in nx.biconnected_component_edges(G):
+            comp = list(comp)
+            if len({resnum.get(x) for e in comp for x in e}) > 1 and len(comp) > 1:
+                long_cycle |= {frozenset(e) for e in comp}
+
+        def bond_kind(u, v):
+            """None if the bond is fixed, else (kind, residue)."""
+            if frozenset((u, v)) not in bridges:
+                return None
+            if resnum[u] != resnum[v]:
+                return None  # peptide C-N (or any other inter-residue bond): fixed
+            nu, nv = name[u], name[v]
+            if {nu, nv} == {"N", "CA"}:
+                return ("phi", resnum[u])
+            if {nu, nv} == {"CA", "C"}:
+                return ("psi", resnum[u])
+            rn = resname.get(u, "")
+            if (rn, nu, nv) in PLANAR_SIDECHAIN_BONDS or (rn, nv, nu) in PLANAR_SIDECHAIN_BONDS:
+                return None
+            if G.degree(u) < 2 or G.degree(v) < 2:
+                return None
+            return ("chi", resnum[u])
+
+        max_bonds = 3 * (max_span + 2) + 12  # generous: any path within max_span + 1 residues
+        for src in G.nodes:
+            if src not in sb:
+                continue
+            for dst, path in nx.single_source_shortest_path(G, src, cutoff=max_bonds).items():
+                if dst not in sb or src >= dst or len(path) - 1 <= config.bond14_separation:
+                    continue
+                if abs(resnum[src] - resnum[dst]) > max_span + 1:
+                    continue
+                interior = list(zip(path[1:-2], path[2:-1]))
+                if any(frozenset(e) in long_cycle for e in interior):
+                    cls, window = "C", None
+                else:
+                    kinds = [k for k in (bond_kind(u, v) for u, v in interior) if k is not None]
+                    R = {r for _, r in kinds}
+                    if not R:
+                        cls, window = "rigid", None
+                    elif len(R) == 1 and all(abs(resnum[x] - next(iter(R))) <= 1 for x in (src, dst)):
+                        cls, window = "A", None
+                    elif max(R) - min(R) + 1 <= max_span:
+                        cls, window = "B", (min(R), max(R))
+                    else:
+                        cls, window = "C", None
+                out[(sb[src], sb[dst])] = (cls, window)
+                out[(sb[dst], sb[src])] = (cls, window)
+    return out

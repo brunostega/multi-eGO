@@ -101,11 +101,17 @@ _args_dict_shared = {
     "--learn_local_pairs": {
         "default": "all",
         "type": str,
-        "choices": ["all", "no_phipsi", "none"],
-        "help": "Which local intramolecular pairs (4-5 bonds apart, written in [ pairs ]) are learned. "
-        "all (default): every local pair is learned (current behaviour); no_phipsi: not those whose distance "
+        "choices": ["all", "no_phipsi", "none", "torsion"],
+        "help": "Which local intramolecular pairs are learned. all (default): every local pair is learned "
+        "(current behaviour); no_phipsi: not the local pairs (4-5 bonds apart, written in [ pairs ]) whose distance "
         "depends on a backbone phi/psi torsion (the backbone Ramachandran distribution is left to the dihedrals / "
-        "CMAPs); none: no local pair is learned. Pairs that are not learned keep the mg prior.",
+        "CMAPs); none: no local pair (4-5 bonds) is learned. torsion: pairs at any bond distance are classified by "
+        "the torsions that set their distance (bonded.torsion_pair_classes): rigid (no free torsion) and A (the "
+        "torsions of one residue, both atoms within that residue +- 1: a single-residue CMAP / side-chain term) are "
+        "not learned; B (the torsions of 2 to local_torsion_span = 3 consecutive residues: turns, helix "
+        "nucleation, side chain - neighbour backbone) are learned with the energy only (sigma of the prior) and "
+        "one correction shared over the pairs of the same torsion window; C (everything else) is learned as "
+        "usual. Pairs that are not learned keep the mg prior.",
     },
     "--band_promotion": {
         "default": False,
