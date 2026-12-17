@@ -49,6 +49,12 @@ One HDF5 file per molecule-pair combination, named:
 Each file contains a table with columns:
 `molecule_name_ai`, `ai`, `molecule_name_aj`, `aj`, `distance`, `probability`, `cutoff`, `learned`.
 
+followed by two potential-of-mean-force distances, `distance_pmf` and `distance_pmf_window`: the maximum of the
+in-contact histogram, smoothed with a 0.01 nm Gaussian and divided by r^2 (the minimum of the PMF
+-kT ln(p(r)/r^2)), searched below the cutoff or only between `distance` and `distance` + 0.03 nm. `distance` is
+the exponential soft-minimum (close to the 5th percentile of the in-contact distances); multi-eGO uses it for the
+sigma of attractive pairs unless `distance_mode` selects one of the PMF columns.
+
 ### Examples
 
 Compute all matrices (intra + same-species inter + cross-species inter) from HDF5 histograms:

@@ -3,6 +3,7 @@ import itertools
 import numpy as np
 import pandas as pd
 import glob
+import gzip
 import os
 import git
 import time
@@ -187,6 +188,22 @@ def parse_symmetry_list(symmetry_list):
     return symmetry
 
 
+PMF_DISTANCE_COLUMNS = ["distance_pmf", "distance_pmf_window"]
+
+
+def matrix_text_columns(path, col_names):
+    """
+    Column names of a plain-text contact matrix: the 8 standard ones, plus distance_pmf and
+    distance_pmf_window when the file has the two extra columns that make_mat writes.
+    """
+    opener = gzip.open if path.endswith(".gz") else open
+    with opener(path, "rt") as fh:
+        n_fields = len(fh.readline().split())
+    if n_fields == len(col_names) + len(PMF_DISTANCE_COLUMNS):
+        return col_names + PMF_DISTANCE_COLUMNS
+    return col_names
+
+
 def read_molecular_contacts(path, ensemble_molecules_idx_sbtype_dictionary, simulation, h5=False):
     """
     Reads intra-/intermat files to determine molecular contact statistics.
@@ -206,6 +223,8 @@ def read_molecular_contacts(path, ensemble_molecules_idx_sbtype_dictionary, simu
     }
 
     if not h5:
+        col_names = matrix_text_columns(path, col_names)
+        col_types.update({c: np.float64 for c in col_names if c.startswith("distance_pmf")})
         contact_matrix = pd.read_csv(path, header=None, sep=r"\s+", names=col_names, dtype=col_types)
         contact_matrix["learned"] = contact_matrix["learned"].fillna(1).astype(bool)
     else:

@@ -89,6 +89,17 @@ _args_dict_shared = {
         "all 0). t_RC floors the reference probability and sets the normalisation (|ln t_RC|, or |logit(t_RC)| "
         "with logit). Off by default: t_RC = t_MD, the training threshold.",
     },
+    "--distance_mode": {
+        "default": "softmin",
+        "type": str,
+        "choices": ["softmin", "pmf", "pmf_window"],
+        "help": "Training distance used for the sigma of attractive pairs. softmin (default): make_mat's distance, "
+        "an exponential soft-minimum of the in-contact distances (close to their 5th percentile). pmf: the minimum "
+        "of the in-contact potential of mean force (maximum of the smoothed p(r)/r^2), make_mat column "
+        "distance_pmf. pmf_window: the same, searched within [softmin, softmin + 0.03 nm] so a population further "
+        "out does not take it, column distance_pmf_window. The pmf modes need matrices written by make_mat from "
+        "this version; walls keep the soft-min reference distance.",
+    },
     "--hbond_learn": {
         "type": str,
         "default": "learn",
@@ -378,6 +389,9 @@ def validate_args(args):
     n_eff_floor = getattr(args, "n_eff_floor", "none")
     if n_eff_floor not in args_dict["--n_eff_floor"]["choices"]:
         raise ValueError(f"--n_eff_floor ({n_eff_floor}) must be one of {args_dict['--n_eff_floor']['choices']}")
+    distance_mode = getattr(args, "distance_mode", "softmin")
+    if distance_mode not in args_dict["--distance_mode"]["choices"]:
+        raise ValueError(f"--distance_mode ({distance_mode}) must be one of {args_dict['--distance_mode']['choices']}")
     hbond_learn = getattr(args, "hbond_learn", "learn")
     if hbond_learn not in args_dict["--hbond_learn"]["choices"]:
         raise ValueError(f"--hbond_learn ({hbond_learn}) must be one of {args_dict['--hbond_learn']['choices']}")

@@ -376,3 +376,61 @@ class TestGenerateC12Values:
         # Only pairs (i,j) where resnum_j == resnum_i + 1 should be scaled
         assert result[0, 1] == pytest.approx(2.0e-6)  # 0→1 scaled
         assert result[0, 2] == pytest.approx(1.0e-6)  # 0→2 not scaled (shift mismatch)
+
+
+# ---------------------------------------------------------------------------
+# pmf_distances (distance_pmf, distance_pmf_window columns)
+# ---------------------------------------------------------------------------
+
+pmf_distances = _mod.pmf_distances
+
+
+def _histogram(density, cutoff, dx=0.0025, rmax=0.75):
+    """make_mat-style (values, weights): bin centres plus a dummy value, densities plus the cutoff."""
+    r = 0.5 * dx + dx * np.arange(int(round(rmax / dx)))
+    w = density(r)
+    w = np.where(r <= cutoff, w, 0.0)
+    return np.append(r, r[-1] + dx), np.append(w, cutoff)
+
+
+def _lj_density(rmin, eps, kT=2.494):
+    s = rmin / 2 ** (1 / 6)
+
+    def f(r):
+        u = 4 * eps * ((s / r) ** 12 - (s / r) ** 6)
+        return r**2 * np.exp(-(u - u.min()) / kT)
+
+    return f
+
+
+class TestPmfDistances:
+    def test_single_well_recovers_rmin(self):
+        values, weights = _histogram(_lj_density(0.21, 2.0), cutoff=0.27)
+        d_pmf, d_win = pmf_distances(values, weights)
+        assert d_pmf == pytest.approx(0.21, abs=0.006)
+        assert d_win == pytest.approx(0.21, abs=0.006)
+        assert c12_avg(values, weights) < 0.21 - 0.01  # the soft-min sits below the well
+
+    def test_window_resists_far_population(self):
+        near = _lj_density(0.20, 2.0)
+
+        def mix(r):
+            far = np.exp(-0.5 * ((r - 0.25) / 0.01) ** 2)
+            p_near = near(r)
+            return 0.4 * p_near / p_near.sum() + 0.6 * far / far.sum()
+
+        values, weights = _histogram(mix, cutoff=0.27)
+        d_pmf, d_win = pmf_distances(values, weights)
+        assert d_pmf > 0.24  # the global maximum is taken by the population further out
+        assert d_win < 0.225  # the windowed one stays on the contact well
+        s = c12_avg(values, weights)
+        assert s <= d_win <= s + 0.03 + 1e-9
+
+    def test_empty_histogram(self):
+        values, weights = _histogram(lambda r: np.zeros_like(r), cutoff=0.3)
+        assert pmf_distances(values, weights) == (0.0, 0.0)
+
+    def test_within_cutoff(self):
+        values, weights = _histogram(lambda r: np.ones_like(r), cutoff=0.4)
+        d_pmf, d_win = pmf_distances(values, weights)
+        assert 0 < d_pmf <= 0.4 and 0 < d_win <= 0.4

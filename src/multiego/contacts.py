@@ -638,6 +638,46 @@ def _load_reference_matrix(reference, ensemble, args):
     return name, contact_matrix
 
 
+DISTANCE_MODE_COLUMNS = {"pmf": "distance_pmf", "pmf_window": "distance_pmf_window"}
+
+
+def select_train_distance(contact_matrix, mode, path=""):
+    """
+    Choose which training distance is used as ``distance`` (and so for the sigma of attractive pairs).
+
+    ``softmin`` (default) keeps make_mat's ``distance`` (exponential soft-minimum, c12_avg). ``pmf`` and
+    ``pmf_window`` use the ``distance_pmf`` / ``distance_pmf_window`` columns that make_mat writes: the minimum
+    of the in-contact potential of mean force (maximum of the smoothed p(r)/r^2), globally or within
+    [softmin, softmin + 0.03 nm]. Pairs whose PMF distance is 0 (no histogram) keep the soft-min distance.
+    Only the training matrix is changed: the reference ``rc_distance`` (used for walls) stays the soft-min.
+
+    Parameters
+    ----------
+    contact_matrix : pd.DataFrame
+        Training contact matrix as read by ``fileio.read_molecular_contacts``.
+    mode : str
+        softmin, pmf or pmf_window.
+    path : str
+        Matrix path, for the error message.
+
+    Returns
+    -------
+    pd.DataFrame
+        The matrix with ``distance`` replaced in the pmf modes.
+    """
+    if mode in (None, "softmin"):
+        return contact_matrix
+    col = DISTANCE_MODE_COLUMNS[mode]
+    if col not in contact_matrix.columns:
+        raise ValueError(
+            f"--distance_mode {mode} needs the '{col}' column in the training matrix {path}: "
+            "recompute it with make_mat from this version"
+        )
+    alt = contact_matrix[col].astype("float64")
+    contact_matrix["distance"] = alt.where(alt > 0, contact_matrix["distance"])
+    return contact_matrix
+
+
 def _load_train_matrix(
     simulation,
     reference,
@@ -738,6 +778,7 @@ def _load_train_matrix(
         computed_contact_matrices.add(train_name)
 
     contact_matrix = train_contact_matrices_general[train_name].copy()
+    contact_matrix = select_train_distance(contact_matrix, getattr(args, "distance_mode", "softmin"), path)
 
     ref_name = f"{args.system}/{reference['reference']}/{reference['matrix']}".replace("/", "_")
 

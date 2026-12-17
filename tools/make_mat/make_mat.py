@@ -23,8 +23,11 @@ _DEFAULT_C12 = {
     atom_name: rc_c12 for atom_name, rc_c12 in zip(type_definitions.gromos_atp.name, type_definitions.gromos_atp.rc_c12)
 }
 
-COLUMNS = ["mi", "ai", "mj", "aj", "c12dist", "p", "cutoff"]
+COLUMNS = ["mi", "ai", "mj", "aj", "c12dist", "p", "cutoff", "pmfdist", "pmfwdist"]
 CUTOFF_FACTOR = 1.45
+# potential-of-mean-force distances (distance_pmf, distance_pmf_window columns)
+PMF_KERNEL = 0.01  # nm, width of the Gaussian that smooths the histogram before the PMF maximum is taken
+PMF_WINDOW = 0.03  # nm, distance_pmf_window searches the PMF maximum within [softmin, softmin + PMF_WINDOW]
 
 
 def create_matrix_mask(
@@ -92,6 +95,8 @@ def write_mat(df, output_file):
             "aj": "aj",
             "c12dist": "distance",
             "p": "probability",
+            "pmfdist": "distance_pmf",
+            "pmfwdist": "distance_pmf_window",
         }
     )
 
@@ -102,6 +107,8 @@ def write_mat(df, output_file):
     df["distance"] = df["distance"].astype("float64")
     df["probability"] = df["probability"].astype("float64")
     df["cutoff"] = df["cutoff"].astype("float64")
+    df["distance_pmf"] = df["distance_pmf"].astype("float64")
+    df["distance_pmf_window"] = df["distance_pmf_window"].astype("float64")
 
     # Force the column order
     ordered_columns = [
@@ -113,6 +120,8 @@ def write_mat(df, output_file):
         "probability",
         "cutoff",
         "learned",
+        "distance_pmf",
+        "distance_pmf_window",
     ]
     df = df[ordered_columns]
 
@@ -197,6 +206,8 @@ def run_mat_(arguments):
         results_df["c12dist"] = 0.0
         results_df["p"] = 0.0
         results_df["cutoff"] = 0.0
+        results_df["pmfdist"] = 0.0
+        results_df["pmfwdist"] = 0.0
 
         if np.isin(int(ai), protein_ref_indices_i):
             cut_i = np.where(protein_ref_indices_i == int(ai))[0][0]
@@ -206,6 +217,9 @@ def run_mat_(arguments):
             ref_df.loc[len(ref_df)] = c12_cutoff[cut_i]
 
             c12dist = ref_df.apply(lambda x: c12_avg(ref_df.index.to_numpy(), weights=x.to_numpy()), axis=0).values
+            pmf = np.array(
+                [pmf_distances(ref_df.index.to_numpy(), ref_df[c].to_numpy()) for c in ref_df.columns], dtype=float
+            ).reshape(-1, 2)
             if mat_type == "intra":
                 p = ref_df.apply(
                     lambda x: calculate_probability(ref_df.index.to_numpy(), weights=x.to_numpy()),
@@ -224,6 +238,8 @@ def run_mat_(arguments):
             results_df.loc[results_df["aj"].isin(protein_ref_indices_j), "c12dist"] = c12dist
             results_df.loc[results_df["aj"].isin(protein_ref_indices_j), "p"] = p
             results_df.loc[results_df["aj"].isin(protein_ref_indices_j), "cutoff"] = c12_cutoff[cut_i].astype(float)
+            results_df.loc[results_df["aj"].isin(protein_ref_indices_j), "pmfdist"] = pmf[:, 0]
+            results_df.loc[results_df["aj"].isin(protein_ref_indices_j), "pmfwdist"] = pmf[:, 1]
 
         if df.empty:
             df = results_df.copy()
@@ -429,6 +445,48 @@ def c12_avg(values, weights):
         exp_aver = 0
 
     return exp_aver
+
+
+def pmf_distances(values, weights, kernel=PMF_KERNEL, window=PMF_WINDOW):
+    """
+    Distances at the minimum of the in-contact potential of mean force of a histogram.
+
+    The in-contact histogram (bins up to the cutoff, encoded as the last weight, as in ``c12_avg``) is smoothed
+    with a Gaussian of width ``kernel`` (normalised at the edges, so missing bins beyond 0 and the cutoff do
+    not pull it down) and divided by r^2; its maximum is the minimum of the PMF -kT ln(p(r)/r^2).
+
+    Parameters
+    ----------
+    values : np.array
+        The array of the histograms x values
+    weights : np.array
+        The array with the respective weights (last element: the cutoff)
+    kernel : float
+        Width (nm) of the Gaussian smoothing
+    window : float
+        Width (nm) of the search window above the c12_avg distance for the windowed estimate
+
+    Returns
+    -------
+    (float, float)
+        distance_pmf: global maximum of the smoothed p(r)/r^2 below the cutoff;
+        distance_pmf_window: its maximum within [c12_avg, c12_avg + window], which anchors the estimate on
+        the contact well when a population further out (inside the cutoff) is larger. (0, 0) for an empty
+        histogram.
+    """
+    cutoff, i, norm, v, w = get_col_params(values, weights)
+    if np.sum(w) == 0:
+        return 0.0, 0.0
+    dx = v[1] - v[0] if len(v) > 1 else values[1] - values[0]
+    half = int(np.ceil(3 * kernel / dx))
+    k = np.exp(-0.5 * (np.arange(-half, half + 1) * dx / kernel) ** 2)
+    smooth = np.convolve(w, k, mode="same") / np.convolve(np.ones_like(w), k, mode="same")
+    g = smooth / v**2
+    d_pmf = float(v[np.argmax(g)])
+    s = c12_avg(values, weights)
+    m = (v >= s) & (v <= s + window)
+    d_win = float(v[m][np.argmax(g[m])]) if m.any() else float(s)
+    return d_pmf, d_win
 
 
 def warning_cutoff_histo(cutoff, max_adaptive_cutoff):
@@ -873,6 +931,8 @@ def main_routine(mol_i, mol_j, topology_mego, topology_ref, molecules_name, pref
         df["aj"] = np.tile(all_aj, original_size_i)
         df["c12dist"] = 0.0
         df["p"] = 0.0
+        df["pmfdist"] = 0.0
+        df["pmfwdist"] = 0.0
         cuts = []
         for ai, aj in zip(df["ai"], df["aj"]):
             # Check if both ai and aj are in reference indices
@@ -934,7 +994,7 @@ def main_routine(mol_i, mol_j, topology_mego, topology_ref, molecules_name, pref
         df["residue_diff"] = df.apply(
             lambda row: abs(d_ref_ai_to_ri_i[row["ai"]] - d_ref_ai_to_ri_i[row["aj"]]), axis=1
         )
-        df.loc[df["residue_diff"] > 2, ["p", "c12dist", "learned"]] = 0
+        df.loc[df["residue_diff"] > 2, ["p", "c12dist", "pmfdist", "pmfwdist", "learned"]] = 0
         df.drop(columns=["residue_diff"], inplace=True)
 
     if mol_i == mol_j and args.nonb:
@@ -943,7 +1003,7 @@ def main_routine(mol_i, mol_j, topology_mego, topology_ref, molecules_name, pref
         df["residue_diff"] = df.apply(
             lambda row: abs(d_ref_ai_to_ri_i[row["ai"]] - d_ref_ai_to_ri_i[row["aj"]]), axis=1
         )
-        df.loc[df["residue_diff"] < 3, ["p", "c12dist", "learned"]] = 0
+        df.loc[df["residue_diff"] < 3, ["p", "c12dist", "pmfdist", "pmfwdist", "learned"]] = 0
         df.drop(columns=["residue_diff"], inplace=True)
 
     df["mi"] = df["mi"].map("{:}".format)
@@ -953,6 +1013,8 @@ def main_routine(mol_i, mol_j, topology_mego, topology_ref, molecules_name, pref
     df["c12dist"] = df["c12dist"].map("{:,.6f}".format)
     df["p"] = df["p"].map("{:,.6e}".format)
     df["cutoff"] = df["cutoff"].map("{:,.6f}".format)
+    df["pmfdist"] = df["pmfdist"].map("{:,.6f}".format)
+    df["pmfwdist"] = df["pmfwdist"].map("{:,.6f}".format)
     df.index = range(len(df.index))
 
     out_name = args.out_name + "_" if args.out_name else ""
