@@ -238,6 +238,12 @@ def set_sig_epsilon(meGO_LJ, parameters):
     E * max(n_eff, 1) / max(n_eff_window, 1) (epsilon scales), and only the energy is learned (sigma of
     the prior). Class rigid / A pairs are not passed here (they keep the mg prior).
 
+    n_eff_floor bond (columns ``patch_p_md``, ``patch_p_rc``, set by ``n_eff_bond_floor``): the bonded
+    neighbourhood pairs of a floored residue contact that are below md_threshold use the main contact's
+    probabilities in place of their own, and are learned as attractive with the energy only: not being
+    measured, they start from the energy they would otherwise keep, epsilon = base + s * change with base the
+    attractive prior, else the attractive mg prior (sigma likewise). They are never walls or band-promoted.
+
     Only contacts with probability >= md_threshold are learned; the others keep the prior.
 
     1. Attractive, eps_lin > epsilon_min:
@@ -329,17 +335,25 @@ def set_sig_epsilon(meGO_LJ, parameters):
         E = pd.Series(E, index=meGO_LJ.index).where(~local_b, E_b)
         eps_top = eps_min + E
     above_md = meGO_LJ["probability"] >= meGO_LJ["md_threshold"]
+    # n_eff_floor bond: neighbourhood pairs of a floored residue contact take the main contact's probabilities
+    patch = (
+        meGO_LJ["patch_p_md"].notna() & ~above_md
+        if "patch_p_md" in meGO_LJ.columns
+        else pd.Series(False, index=meGO_LJ.index)
+    )
+    p_md = meGO_LJ["probability"].where(~patch, meGO_LJ.get("patch_p_md"))
+    p_rc = meGO_LJ["rc_probability"].where(~patch, meGO_LJ.get("patch_p_rc"))
     # thresholds: t_MD for the training probability, t_RC for the reference probability and the normalisation
     # (t_RC = t_MD unless p_rc_th, see contacts.initialize_molecular_contacts)
     t_md = meGO_LJ["p_floor"]
     t_rc = meGO_LJ["p_floor_rc"] if "p_floor_rc" in meGO_LJ.columns else t_md
     if getattr(parameters, "logit", False):
-        change = logit_change(meGO_LJ["probability"], meGO_LJ["rc_probability"], t_md, t_rc)
+        change = logit_change(p_md, p_rc, t_md, t_rc)
         s = E / np.abs(logit(t_rc))
     else:
-        P = np.maximum(meGO_LJ["rc_probability"], t_rc)
+        P = np.maximum(p_rc, t_rc)
         with np.errstate(divide="ignore", invalid="ignore"):
-            change = np.log(meGO_LJ["probability"] / P)
+            change = np.log(p_md / P)
         s = E / np.abs(np.log(t_rc))
     eps_lin = eps_p + s * change
 
@@ -362,7 +376,7 @@ def set_sig_epsilon(meGO_LJ, parameters):
 
     # absolute (training-only) energy on the same scale: epsilon_min at p_floor, eps_top at probability 1
     with np.errstate(divide="ignore"):
-        eps_train = eps_top + s * np.log(meGO_LJ["probability"])
+        eps_train = eps_top + s * np.log(p_md)
     prior_att = meGO_LJ["epsilon_prior"] > 0
 
     # 1. attractive: eps_lin, or with train_cap never more than eps_train (an enrichment never lowers the prior)
@@ -398,6 +412,20 @@ def set_sig_epsilon(meGO_LJ, parameters):
             )
     meGO_LJ.loc[att, "sigma"] = sigma_att[att]
     meGO_LJ.loc[att, "learned"] = 1
+
+    # n_eff_floor bond: neighbourhood pairs below md_threshold, energy only. They are not measured, so they start
+    # from the energy they would otherwise keep: the attractive prior, else the attractive mg prior (sigma likewise)
+    if patch.any():
+        prior_ok = meGO_LJ["epsilon_prior"] > 0
+        base = meGO_LJ["epsilon_prior"].where(prior_ok, np.maximum(meGO_LJ["mg_epsilon"], 0.0))
+        sig_patch = meGO_LJ["sigma_prior"].where(prior_ok, meGO_LJ["mg_sigma"])
+        eps_patch = base + s * change
+        if train_cap:
+            eps_patch = np.minimum(eps_patch, np.maximum(base, eps_train))
+        att_patch = patch & (eps_patch > eps_min) & (s * change > 0)
+        meGO_LJ.loc[att_patch, "epsilon"] = eps_patch[att_patch]
+        meGO_LJ.loc[att_patch, "sigma"] = sig_patch[att_patch]
+        meGO_LJ.loc[att_patch, "learned"] = 1
 
     # 2. prior attractive depleted below epsilon_min: bare wall
     wall = above_md & prior_att & (eps_lin <= eps_min)
@@ -901,6 +929,117 @@ def local_torsion_classes(meGO_LJ, meGO_ensemble):
     return meGO_LJ, note
 
 
+N_EFF_FLOOR_MIN_SEP = 3  # n_eff_floor bond: smallest |i - j| of an intramolecular residue pair that is floored
+
+
+def n_eff_bond_floor(meGO_LJ, meGO_ensemble):
+    """
+    n_eff_floor bond: floor n_eff at the bonded neighbourhood of the main atom contact, and spread the energy
+    of a floored residue contact over that neighbourhood (scale temperature).
+
+    For each residue pair (grouped as in ``compute_n_eff``; class B pairs of learn_local_pairs torsion are
+    left out, they are shared per torsion window; intramolecular residue pairs closer than
+    ``N_EFF_FLOOR_MIN_SEP`` residues are left to the local rules):
+
+    1. main contact (a, b): the learnable atom pair (probability >= md_threshold) with the largest training
+       probability (ties: the first pair name, the same for both orders of the residue pair); nothing is
+       done unless it is enriched (probability > rc_probability);
+    2. patch N(a) x N(b), N(x) = x and the heavy atoms bonded to it (``bonded.bonded_heavy_neighbours``),
+       floor = |N(a)| |N(b)| (O-O 4, N-CA 12, CA-CA 16 for an amino acid with CB);
+    3. if max(n_eff, 1) >= floor nothing changes; otherwise n_eff = floor for every atom pair of the residue
+       pair, and the patch pairs below md_threshold and not depleted (probability >= rc_probability: not
+       measured either way) are learned with the main contact's
+       probabilities (columns ``patch_p_md``, ``patch_p_rc``): same change as the main contact, energy only,
+       added to the energy the pair would otherwise keep (attractive prior, else attractive mg prior; sigma
+       likewise, see ``set_sig_epsilon``). Patch pairs above md_threshold keep their own change.
+
+    The residue contact then still receives about kB T times its enrichment in total (floor pairs of
+    kB T x / floor), spread over the atom pairs that are necessarily close whenever (a, b) is in contact,
+    instead of all of it on (a, b) when the contact cutoffs leave a single atom pair (e.g. two carbonyl O).
+
+    Parameters
+    ----------
+    meGO_LJ : pd.DataFrame
+        Rows to be learned (ai, aj, molecule names, same_chain, source, reference, probability,
+        rc_probability, md_threshold, n_eff; ``local_class`` if learn_local_pairs torsion).
+    meGO_ensemble : MeGOEnsemble
+        For the bond graph.
+
+    Returns
+    -------
+    (pd.DataFrame, str)
+        meGO_LJ with n_eff floored and ``patch_p_md`` / ``patch_p_rc`` set on the patch pairs, and a note.
+    """
+    meGO_LJ = meGO_LJ.copy()
+    meGO_LJ["patch_p_md"] = np.nan
+    meGO_LJ["patch_p_rc"] = np.nan
+    if meGO_LJ.empty:
+        return meGO_LJ, ""
+    nbr = bonded.bonded_heavy_neighbours(meGO_ensemble)
+    not_b = ~meGO_LJ["local_class"].eq("B") if "local_class" in meGO_LJ.columns else pd.Series(True, meGO_LJ.index)
+    keys = [
+        meGO_LJ["source"].astype(str),
+        meGO_LJ["reference"].astype(str),
+        meGO_LJ["same_chain"].fillna(False).astype(bool),
+        meGO_LJ["molecule_name_ai"].astype(str),
+        meGO_LJ["molecule_name_aj"].astype(str),
+        meGO_LJ["ai"].astype(str).str.rsplit("_", n=1).str[1],
+        meGO_LJ["aj"].astype(str).str.rsplit("_", n=1).str[1],
+    ]
+    group = pd.Series(pd.MultiIndex.from_arrays(keys).factorize()[0], index=meGO_LJ.index)
+    p_md = meGO_LJ["probability"].fillna(0.0)
+    p_rc = meGO_LJ["rc_probability"].fillna(0.0)
+    # local residue pairs (same chain, |i - j| < N_EFF_FLOOR_MIN_SEP) are left to the local rules
+    sep = (keys[5].astype(int) - keys[6].astype(int)).abs()
+    nonlocal_rp = ~keys[2] | (keys[3] != keys[4]) | (sep >= N_EFF_FLOOR_MIN_SEP)
+    above = not_b & nonlocal_rp & (p_md >= meGO_LJ["md_threshold"])
+    if not above.any():
+        return meGO_LJ, ""
+    # main contact: largest training probability; ties broken by the (unordered) pair name, so that both
+    # orders of a residue pair pick the same atom pair
+    canon = [min(x, y) + "|" + max(x, y) for x, y in zip(meGO_LJ["ai"].astype(str), meGO_LJ["aj"].astype(str))]
+    cand = pd.DataFrame({"g": group[above], "p": p_md[above], "c": pd.Series(canon, index=meGO_LJ.index)[above]})
+    main = cand.sort_values(["g", "p", "c"], ascending=[True, False, True]).groupby("g").head(1)
+    main = pd.Series(main.index, index=main["g"])
+
+    n_res, n_patch, n_pairs = 0, 0, 0
+    examples = []
+    rows_by_group = group[not_b].groupby(group[not_b]).groups
+    for g, i in main.items():
+        if not p_md[i] > p_rc[i]:
+            continue  # the residue contact is not enriched
+        a, b = str(meGO_LJ.at[i, "ai"]), str(meGO_LJ.at[i, "aj"])
+        na, nb = nbr.get(a, frozenset([a])), nbr.get(b, frozenset([b]))
+        floor = len(na) * len(nb)
+        n_old = max(float(np.nan_to_num(meGO_LJ.at[i, "n_eff"], nan=0.0)), 1.0)
+        if n_old >= floor:
+            continue
+        idx = rows_by_group[g]
+        meGO_LJ.loc[idx, "n_eff"] = float(floor)
+        sub = meGO_LJ.loc[idx]
+        # patch pairs: below md_threshold and not measurably depleted (a pair seen less than in the reference
+        # carries information of its own and keeps the usual rule)
+        in_patch = (
+            sub["ai"].astype(str).isin(na)
+            & sub["aj"].astype(str).isin(nb)
+            & (p_md.loc[idx] < meGO_LJ.loc[idx, "md_threshold"])
+            & (p_md.loc[idx] >= p_rc.loc[idx])
+        )
+        meGO_LJ.loc[in_patch[in_patch].index, "patch_p_md"] = p_md[i]
+        meGO_LJ.loc[in_patch[in_patch].index, "patch_p_rc"] = p_rc[i]
+        n_res += 1
+        n_pairs += len(idx)
+        n_patch += int(in_patch.sum())
+        if len(examples) < 3:
+            examples.append(f"{a}-{b} (n_eff {n_old:.2f} -> {floor})")
+    note = (
+        f" - n_eff_floor bond: {n_res} enriched residue contacts below their bonded-neighbourhood floor "
+        f"({n_pairs} atom pairs re-scaled, {n_patch} neighbourhood pairs below md_threshold learned with the "
+        f"main contact's change, energy only)" + (f", e.g. {', '.join(examples)}" if examples else "") + "\n"
+    )
+    return meGO_LJ, note
+
+
 def suggest_epsilon(meGO_LJ):
     """
     epsilon on the default scale (epsilon0) equivalent to the temperature scale: kB T / mean(n_eff).
@@ -969,6 +1108,12 @@ def generate_LJ(meGO_ensemble, train_dataset, parameters):
         meGO_LJ = meGO_LJ.loc[~frozen_local]
 
     scale_note = local_note
+    if getattr(parameters, "n_eff_floor", "none") == "bond":
+        if getattr(parameters, "scale", "epsilon0") == "temperature":
+            meGO_LJ, floor_note = n_eff_bond_floor(meGO_LJ, meGO_ensemble)
+            scale_note += floor_note
+        else:
+            scale_note += " - n_eff_floor bond acts only with scale temperature (n_eff is not used): ignored\n"
     if getattr(parameters, "scale", "epsilon0") == "temperature":
         scale_note += suggest_epsilon(meGO_LJ)
     if getattr(parameters, "logit", False) or getattr(parameters, "p_rc_th", False):

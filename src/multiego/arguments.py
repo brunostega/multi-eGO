@@ -98,6 +98,17 @@ _args_dict_shared = {
         "mg prior if the reference prior is not attractive), so the H-bond geometry does not change; epsilon is "
         "learned as usual.",
     },
+    "--n_eff_floor": {
+        "default": "none",
+        "type": str,
+        "choices": ["none", "bond"],
+        "help": "Floor of n_eff (scale temperature only). none (default): n_eff floored at 1, as before. bond: for "
+        "each enriched residue contact, the main atom contact (a, b) (largest training probability) defines the "
+        "patch N(a) x N(b), N(x) = x and the heavy atoms bonded to it; if n_eff is below the patch size "
+        "(O-O 4, N-CA 12, CA-CA 16), n_eff is set to the patch size and the patch pairs below md_threshold are "
+        "learned with the main contact's change (energy only, sigma of the prior), so the residue contact "
+        "keeps its total energy but spreads it over the atoms that are close whenever (a, b) is.",
+    },
     "--learn_local_pairs": {
         "default": "all",
         "type": str,
@@ -364,6 +375,9 @@ def validate_args(args):
         raise ValueError(
             f"--learn_local_pairs ({learn_local}) must be one of {args_dict['--learn_local_pairs']['choices']}"
         )
+    n_eff_floor = getattr(args, "n_eff_floor", "none")
+    if n_eff_floor not in args_dict["--n_eff_floor"]["choices"]:
+        raise ValueError(f"--n_eff_floor ({n_eff_floor}) must be one of {args_dict['--n_eff_floor']['choices']}")
     hbond_learn = getattr(args, "hbond_learn", "learn")
     if hbond_learn not in args_dict["--hbond_learn"]["choices"]:
         raise ValueError(f"--hbond_learn ({hbond_learn}) must be one of {args_dict['--hbond_learn']['choices']}")

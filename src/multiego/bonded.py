@@ -590,3 +590,44 @@ def torsion_pair_classes(meGO_ensemble, max_span=config.local_torsion_span):
                 out[(sb[src], sb[dst])] = (cls, window)
                 out[(sb[dst], sb[src])] = (cls, window)
     return out
+
+
+def bonded_heavy_neighbours(meGO_ensemble):
+    """
+    Each atom together with the heavy atoms bonded to it (n_eff_floor bond).
+
+    For an atom a, N(a) = {a} + {heavy atoms bonded to a} (hydrogens are never neighbours; a hydrogen's own
+    set is itself and its heavy atom, e.g. H -> {H, N}). Bonds across residues count (N(i) includes C(i-1)).
+    When a is in contact with b, the pairs N(a) x N(b) are at most about one bond length further apart than
+    a-b, so they are the atom pairs that are necessarily close whenever a-b is.
+
+    Parameters
+    ----------
+    meGO_ensemble : MeGOEnsemble
+        ``topology_dataframe`` (molecule_name, number, sb_type, name) and ``bond_pairs``.
+
+    Returns
+    -------
+    dict
+        {sb_type: frozenset of sb_types}, for every atom that appears in a bond.
+    """
+    top = meGO_ensemble.topology_dataframe
+    out = {}
+    for molecule, bond_pair in meGO_ensemble.bond_pairs.items():
+        sel = top.loc[top["molecule_name"] == molecule]
+        number = sel["number"].astype(str).to_numpy()
+        sb = dict(zip(number, sel["sb_type"].astype(str)))
+        heavy = {n: not str(name).startswith("H") for n, name in zip(number, sel["name"].astype(str))}
+        nbrs = {}
+        for u, v in bond_pair:
+            u, v = str(u), str(v)
+            if u not in sb or v not in sb:
+                continue
+            nbrs.setdefault(u, {sb[u]})
+            nbrs.setdefault(v, {sb[v]})
+            if heavy[v]:
+                nbrs[u].add(sb[v])
+            if heavy[u]:
+                nbrs[v].add(sb[u])
+        out.update({sb[n]: frozenset(s) for n, s in nbrs.items()})
+    return out
