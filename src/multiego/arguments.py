@@ -120,6 +120,17 @@ _args_dict_shared = {
         "learned with the main contact's change (energy only, sigma of the prior), so the residue contact "
         "keeps its total energy but spreads it over the atoms that are close whenever (a, b) is.",
     },
+    "--n_eff_weight": {
+        "default": "none",
+        "type": str,
+        "choices": ["none", "energy"],
+        "help": "How the correction of a residue contact is shared among its atom pairs (scale temperature only). "
+        "none (default): equally, E = kB T / n_eff. energy: in proportion to the energy each pair carries in the "
+        "prior, w_k = max(epsilon_prior, 0) + epsilon_min, i.e. a per-pair n_eff_k = sum_l w_l q_l / w_k "
+        "(q = p / max p in the residue pair, floored at 1), so the pairs that hold a contact's energy (e.g. the "
+        "backbone H-bond triplet H-O, N-O, C-H) take most of its correction. With n_eff_floor bond the floor "
+        "scales the residue pair's total and keeps the shares.",
+    },
     "--learn_local_pairs": {
         "default": "all",
         "type": str,
@@ -386,6 +397,9 @@ def validate_args(args):
         raise ValueError(
             f"--learn_local_pairs ({learn_local}) must be one of {args_dict['--learn_local_pairs']['choices']}"
         )
+    n_eff_weight = getattr(args, "n_eff_weight", "none")
+    if n_eff_weight not in args_dict["--n_eff_weight"]["choices"]:
+        raise ValueError(f"--n_eff_weight ({n_eff_weight}) must be one of {args_dict['--n_eff_weight']['choices']}")
     n_eff_floor = getattr(args, "n_eff_floor", "none")
     if n_eff_floor not in args_dict["--n_eff_floor"]["choices"]:
         raise ValueError(f"--n_eff_floor ({n_eff_floor}) must be one of {args_dict['--n_eff_floor']['choices']}")

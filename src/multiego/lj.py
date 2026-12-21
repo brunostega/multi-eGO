@@ -64,7 +64,7 @@ def create_linearized_mask(
     return mask
 
 
-def compute_n_eff(train_dataset, group_keys=None):
+def compute_n_eff(train_dataset, group_keys=None, weights=None):
     """
     Mean number of atom contacts formed when a residue pair is in contact (nesting assumption).
 
@@ -94,6 +94,13 @@ def compute_n_eff(train_dataset, group_keys=None):
         same_chain, source, reference, probability, rc_probability, md_threshold, learned.
     group_keys : array-like, optional
         One hashable key per row replacing the residue pair.
+    weights : array-like, optional
+        n_eff_weight energy: one positive weight w_k per row (see ``n_eff_energy_weights``). The correction of a
+        residue contact is then shared in proportion to w_k instead of equally, giving a per-pair
+
+            n_eff_k^X = sum_{l in R, learned} w_l p_l^X / (p_R^X w_k),
+
+        averaged over the two simulations as above. Equal weights give the unweighted n_eff.
 
     Returns
     -------
@@ -122,16 +129,32 @@ def compute_n_eff(train_dataset, group_keys=None):
         p_md >= train_dataset["md_threshold"].to_numpy(dtype=float)
     )
 
+    w = np.ones(len(group)) if weights is None else np.asarray(weights, dtype=float)
+
     weight, weighted_n = np.zeros(len(group)), np.zeros(len(group))
     for p in (p_rc, p_md):
         p_R = pd.Series(p).groupby(group).transform("max").to_numpy()
-        s_learn = pd.Series(p * learnable).groupby(group).transform("sum").to_numpy()
+        s_learn = pd.Series(p * learnable * w).groupby(group).transform("sum").to_numpy()
         with np.errstate(divide="ignore", invalid="ignore"):
-            n_x = np.where(p_R > 0, s_learn / p_R, 0.0)
+            n_x = np.where(p_R > 0, s_learn / (p_R * w), 0.0)
         weight += p_R
         weighted_n += p_R * n_x
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.where(weight > 0, weighted_n / weight, np.nan)
+
+
+def n_eff_energy_weights(train_dataset):
+    """
+    n_eff_weight energy: weight of each atom pair in the sharing of its residue contact's correction,
+
+        w_k = max(epsilon_prior_k, 0) + epsilon_min,
+
+    the attractive energy the pair carries in the prior (the force field of the reference simulation) plus
+    ``config.epsilon_min``, so that pairs with no or a repulsive prior stay learnable. Equal weights give the
+    unweighted n_eff.
+    """
+    eps = train_dataset["epsilon_prior"].fillna(0.0).to_numpy(dtype=float)
+    return np.maximum(eps, 0.0) + config.epsilon_min
 
 
 def logit(q):
@@ -812,7 +835,12 @@ def init_LJ_datasets(meGO_ensemble, matrices, args):
     train_dataset = train_dataset.loc[train_dataset["rep"] > 0.0].copy()
 
     # mean number of atom contacts per residue contact (scale temperature)
-    train_dataset["n_eff"] = compute_n_eff(train_dataset)
+    weights = None
+    if getattr(args, "n_eff_weight", "none") == "energy":
+        weights = n_eff_energy_weights(train_dataset)
+    train_dataset["n_eff"] = compute_n_eff(train_dataset, weights=weights)
+    # unweighted n_eff of the residue pair (used by n_eff_floor bond when n_eff is energy-weighted)
+    train_dataset["n_eff_res"] = train_dataset["n_eff"] if weights is None else compute_n_eff(train_dataset)
 
     if (np.abs(train_dataset["cutoff"] - 1.45 * train_dataset["rep"] ** (1 / 12))).max() > 1e-5:
         detail = (
@@ -1011,11 +1039,18 @@ def n_eff_bond_floor(meGO_LJ, meGO_ensemble):
         a, b = str(meGO_LJ.at[i, "ai"]), str(meGO_LJ.at[i, "aj"])
         na, nb = nbr.get(a, frozenset([a])), nbr.get(b, frozenset([b]))
         floor = len(na) * len(nb)
-        n_old = max(float(np.nan_to_num(meGO_LJ.at[i, "n_eff"], nan=0.0)), 1.0)
+        n_col = "n_eff_res" if "n_eff_res" in meGO_LJ.columns else "n_eff"
+        n_old = max(float(np.nan_to_num(meGO_LJ.at[i, n_col], nan=0.0)), 1.0)
         if n_old >= floor:
             continue
         idx = rows_by_group[g]
-        meGO_LJ.loc[idx, "n_eff"] = float(floor)
+        if n_col == "n_eff_res" and not np.allclose(
+            meGO_LJ.loc[idx, "n_eff"].fillna(0.0), meGO_LJ.loc[idx, "n_eff_res"].fillna(0.0)
+        ):
+            # energy-weighted shares: the floor scales the residue pair's total (denominator), keeping the shares
+            meGO_LJ.loc[idx, "n_eff"] = np.fmax(meGO_LJ.loc[idx, "n_eff"].fillna(float(floor)), 1.0) * (floor / n_old)
+        else:
+            meGO_LJ.loc[idx, "n_eff"] = float(floor)
         sub = meGO_LJ.loc[idx]
         # patch pairs: below md_threshold and not measurably depleted (a pair seen less than in the reference
         # carries information of its own and keeps the usual rule)
