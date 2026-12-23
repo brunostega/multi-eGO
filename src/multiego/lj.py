@@ -407,6 +407,27 @@ def set_sig_epsilon(meGO_LJ, parameters):
     eps_att = np.minimum(eps_lin, np.maximum(eps_p, eps_train)) if train_cap else eps_lin
     meGO_LJ.loc[att, "epsilon"] = eps_att[att]
     sigma_att = meGO_LJ["distance"] / 2.0 ** (1.0 / 6.0)
+    if getattr(parameters, "sigma_rule", "absolute") == "correction" and "rc_distance_sigma" in meGO_LJ.columns:
+        # (i) training and reference above their thresholds, attractive prior: move the prior sigma by the change of
+        #     measured sigma, sigma = sigma_prior + (sigma_train - sigma_ref), sigma_x = d_x / 2^(1/6)
+        # (ii) otherwise (reference below t_RC, or no attractive prior): sigma = sigma_train
+        d_ref = meGO_LJ["rc_distance_sigma"]
+        corr = (
+            (p_rc >= t_rc)
+            & (meGO_LJ["epsilon_prior"] > 0)
+            & meGO_LJ["sigma_prior"].notna()
+            & d_ref.notna()
+            & (d_ref > 0)
+        )
+        sig_corr = meGO_LJ["sigma_prior"] + (meGO_LJ["distance"] / 2.0 ** (1.0 / 6.0) - d_ref / 2.0 ** (1.0 / 6.0))
+        corr &= sig_corr > 0
+        sigma_att = sigma_att.where(~corr, sig_corr)
+        n_att = int(att.sum())
+        if n_att:
+            _term.note(
+                f"sigma_rule correction: {int((att & corr).sum())} of {n_att} attractive pairs corrected from the "
+                f"prior sigma, {n_att - int((att & corr).sum())} from the training distance"
+            )
     if getattr(parameters, "hbond_learn", "learn") == "fixed":
         # H-bond triplet keeps the prior geometry: sigma of the prior, or of the mg prior if the prior is not attractive
         tri = hbond_triplet_mask(meGO_LJ)
@@ -602,6 +623,7 @@ def init_LJ_datasets(meGO_ensemble, matrices, args):
         "p_floor",
         "p_floor_rc",
         "rc_distance",
+        "rc_distance_sigma",
         "rc_probability",
         "learned",
     ]

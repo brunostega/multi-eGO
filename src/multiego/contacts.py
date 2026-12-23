@@ -598,6 +598,11 @@ def _load_reference_matrix(reference, ensemble, args):
     if args.symmetry:
         contact_matrix = _symmetrize_reference_contacts(contact_matrix, args.symmetry, ensemble.topology_dataframe)
 
+    # reference distance in the same mode as the training distance (sigma_rule correction); walls keep rc_distance
+    contact_matrix["rc_distance_sigma"] = select_reference_distance(
+        contact_matrix, getattr(args, "distance_mode", "softmin")
+    )
+
     contact_matrix["c6_i"] = contact_matrix["rc_ai"].map(c6_map)
     contact_matrix["c6_j"] = contact_matrix["rc_aj"].map(c6_map)
     contact_matrix["c6"] = np.sqrt(contact_matrix["c6_i"] * contact_matrix["c6_j"])
@@ -676,6 +681,22 @@ def select_train_distance(contact_matrix, mode, path=""):
     alt = contact_matrix[col].astype("float64")
     contact_matrix["distance"] = alt.where(alt > 0, contact_matrix["distance"])
     return contact_matrix
+
+
+def select_reference_distance(contact_matrix, mode):
+    """
+    Reference distance measured like the training distance (``distance_mode``), for ``sigma_rule correction``:
+    ``rc_distance`` for softmin, ``rc_distance_pmf`` / ``rc_distance_pmf_window`` for the pmf modes where the
+    reference matrix has them and they are > 0, else ``rc_distance``. ``rc_distance`` itself (walls) is not changed.
+    """
+    base = contact_matrix["rc_distance"].astype("float64")
+    if mode in (None, "softmin"):
+        return base
+    col = "rc_" + DISTANCE_MODE_COLUMNS[mode]
+    if col not in contact_matrix.columns:
+        return base
+    alt = contact_matrix[col].astype("float64")
+    return alt.where(alt > 0, base)
 
 
 def _load_train_matrix(

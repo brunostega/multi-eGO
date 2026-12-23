@@ -131,6 +131,17 @@ _args_dict_shared = {
         "backbone H-bond triplet H-O, N-O, C-H) take most of its correction. With n_eff_floor bond the floor "
         "scales the residue pair's total and keeps the shares.",
     },
+    "--sigma_rule": {
+        "default": "absolute",
+        "type": str,
+        "choices": ["absolute", "correction"],
+        "help": "Sigma of learned attractive pairs. absolute (default): sigma = sigma_train = d_train / 2^(1/6). "
+        "correction: if the reference probability is above its threshold t_RC and the prior is attractive, "
+        "sigma = sigma_prior + (sigma_train - sigma_ref), with sigma_ref = d_ref / 2^(1/6) from the reference "
+        "distance measured in the same distance_mode (so the prior sigma moves by the change of measured sigma, and "
+        "a reference that sits at the prior sigma gives sigma_train); otherwise sigma_train. Pairs below "
+        "md_threshold keep the prior as before.",
+    },
     "--learn_local_pairs": {
         "default": "all",
         "type": str,
@@ -400,6 +411,9 @@ def validate_args(args):
     n_eff_weight = getattr(args, "n_eff_weight", "none")
     if n_eff_weight not in args_dict["--n_eff_weight"]["choices"]:
         raise ValueError(f"--n_eff_weight ({n_eff_weight}) must be one of {args_dict['--n_eff_weight']['choices']}")
+    sigma_rule = getattr(args, "sigma_rule", "absolute")
+    if sigma_rule not in args_dict["--sigma_rule"]["choices"]:
+        raise ValueError(f"--sigma_rule ({sigma_rule}) must be one of {args_dict['--sigma_rule']['choices']}")
     n_eff_floor = getattr(args, "n_eff_floor", "none")
     if n_eff_floor not in args_dict["--n_eff_floor"]["choices"]:
         raise ValueError(f"--n_eff_floor ({n_eff_floor}) must be one of {args_dict['--n_eff_floor']['choices']}")
