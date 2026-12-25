@@ -407,26 +407,27 @@ def set_sig_epsilon(meGO_LJ, parameters):
     eps_att = np.minimum(eps_lin, np.maximum(eps_p, eps_train)) if train_cap else eps_lin
     meGO_LJ.loc[att, "epsilon"] = eps_att[att]
     sigma_att = meGO_LJ["distance"] / 2.0 ** (1.0 / 6.0)
-    if getattr(parameters, "sigma_rule", "absolute") == "correction" and "rc_distance_sigma" in meGO_LJ.columns:
-        # (i) training and reference above their thresholds, attractive prior: move the prior sigma by the change of
-        #     measured sigma, sigma = sigma_prior + (sigma_train - sigma_ref), sigma_x = d_x / 2^(1/6)
-        # (ii) otherwise (reference below t_RC, or no attractive prior): sigma = sigma_train
-        d_ref = meGO_LJ["rc_distance_sigma"]
-        corr = (
-            (p_rc >= t_rc)
-            & (meGO_LJ["epsilon_prior"] > 0)
-            & meGO_LJ["sigma_prior"].notna()
-            & d_ref.notna()
-            & (d_ref > 0)
-        )
-        sig_corr = meGO_LJ["sigma_prior"] + (meGO_LJ["distance"] / 2.0 ** (1.0 / 6.0) - d_ref / 2.0 ** (1.0 / 6.0))
-        corr &= sig_corr > 0
-        sigma_att = sigma_att.where(~corr, sig_corr)
+    if getattr(parameters, "sigma_rule", "absolute") == "gated":
+        # P1: pull the prior sigma towards the training sigma by the fraction of the probability change,
+        #     sigma = sigma_prior + a * (sigma_train - sigma_prior),
+        #     a = min(1, |change| / N) (N the normalisation of the energy step), a = 1 if the reference is below t_RC
+        #     or the prior is not attractive. A convex combination: sigma stays between the prior and the training
+        #     value; equal probabilities keep the prior sigma, a contact absent from the reference takes sigma_train.
+        norm = np.abs(logit(t_rc)) if getattr(parameters, "logit", False) else np.abs(np.log(t_rc))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            a = np.minimum(1.0, np.abs(change) / norm)
+        a = pd.Series(a, index=meGO_LJ.index).fillna(1.0)
+        gate = (p_rc >= t_rc) & (meGO_LJ["epsilon_prior"] > 0) & meGO_LJ["sigma_prior"].notna()
+        a = a.where(gate, 1.0)
+        sig_gated = meGO_LJ["sigma_prior"] + a * (sigma_att - meGO_LJ["sigma_prior"])
+        sigma_att = sigma_att.where(~gate, sig_gated)
         n_att = int(att.sum())
         if n_att:
+            ag = a[att & gate]
             _term.note(
-                f"sigma_rule correction: {int((att & corr).sum())} of {n_att} attractive pairs corrected from the "
-                f"prior sigma, {n_att - int((att & corr).sum())} from the training distance"
+                f"sigma_rule gated: {int((att & gate).sum())} of {n_att} attractive pairs pulled from the prior sigma "
+                f"(mean fraction {ag.mean() if len(ag) else 0:.3f}), {n_att - int((att & gate).sum())} set to the "
+                f"training sigma"
             )
     if getattr(parameters, "hbond_learn", "learn") == "fixed":
         # H-bond triplet keeps the prior geometry: sigma of the prior, or of the mg prior if the prior is not attractive
@@ -623,7 +624,6 @@ def init_LJ_datasets(meGO_ensemble, matrices, args):
         "p_floor",
         "p_floor_rc",
         "rc_distance",
-        "rc_distance_sigma",
         "rc_probability",
         "learned",
     ]

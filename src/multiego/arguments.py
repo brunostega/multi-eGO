@@ -134,13 +134,14 @@ _args_dict_shared = {
     "--sigma_rule": {
         "default": "absolute",
         "type": str,
-        "choices": ["absolute", "correction"],
+        "choices": ["absolute", "gated"],
         "help": "Sigma of learned attractive pairs. absolute (default): sigma = sigma_train = d_train / 2^(1/6). "
-        "correction: if the reference probability is above its threshold t_RC and the prior is attractive, "
-        "sigma = sigma_prior + (sigma_train - sigma_ref), with sigma_ref = d_ref / 2^(1/6) from the reference "
-        "distance measured in the same distance_mode (so the prior sigma moves by the change of measured sigma, and "
-        "a reference that sits at the prior sigma gives sigma_train); otherwise sigma_train. Pairs below "
-        "md_threshold keep the prior as before.",
+        "gated: if the reference probability is above its threshold t_RC and the prior is attractive, the prior "
+        "sigma is pulled towards sigma_train by the fraction of the probability change, "
+        "sigma = sigma_prior + a * (sigma_train - sigma_prior), a = min(1, |change| / N), with change and N the "
+        "probability change and normalisation of the energy step (log-odds and |logit(t_RC)| with logit, else log "
+        "ratio and |ln t_RC|); otherwise sigma_train. Equal probabilities keep the prior sigma, and sigma always "
+        "stays between the prior and the training value. Pairs below md_threshold keep the prior as before.",
     },
     "--learn_local_pairs": {
         "default": "all",
