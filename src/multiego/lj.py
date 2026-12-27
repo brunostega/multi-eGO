@@ -217,6 +217,24 @@ def hbond_triplet_mask(meGO_LJ):
     return mask
 
 
+BACKBONE_ATOMS = {"N", "H", "CA", "C", "O", "O1", "O2", "OXT", "OT1", "OT2"}
+DAMPED_EPS_BINS = [-np.inf, 0.1, 0.3, 1.0, np.inf]
+
+
+def sigma_bias_class(meGO_LJ):
+    """
+    Class of each pair for the estimator bias of sigma_rule damped: pair type (H-bond triplet, backbone-backbone,
+    backbone-side chain, side chain-side chain) times a bin of the prior epsilon (< 0.1, 0.1-0.3, 0.3-1, > 1 kJ/mol).
+    """
+    n_i = meGO_LJ["ai"].astype(str).str.split("_", n=1).str[0]
+    n_j = meGO_LJ["aj"].astype(str).str.split("_", n=1).str[0]
+    bb_i, bb_j = n_i.isin(BACKBONE_ATOMS), n_j.isin(BACKBONE_ATOMS)
+    kind = np.where(bb_i & bb_j, "bb-bb", np.where(bb_i | bb_j, "bb-sc", "sc-sc"))
+    kind = pd.Series(kind, index=meGO_LJ.index).where(~hbond_triplet_mask(meGO_LJ), "hbond")
+    eps_bin = pd.cut(meGO_LJ["epsilon_prior"], DAMPED_EPS_BINS, labels=False).fillna(-1).astype(int)
+    return kind + ":" + eps_bin.astype(str)
+
+
 def set_sig_epsilon(meGO_LJ, parameters):
     """
     Set sigma and epsilon for all LJ interactions from the training and reference probabilities.
@@ -429,6 +447,49 @@ def set_sig_epsilon(meGO_LJ, parameters):
                 f"(mean fraction {ag.mean() if len(ag) else 0:.3f}), {n_att - int((att & gate).sum())} set to the "
                 f"training sigma"
             )
+    if getattr(parameters, "sigma_rule", "absolute") == "damped" and "rc_distance_sigma" in meGO_LJ.columns:
+        # damped correction on identifiable pairs:
+        #   sigma = clip(sigma_prior + lam * (sigma_train - sigma_ref); sigma_train +- max(W_c, |sigma_prior - sigma_train|))
+        #   lam = (1 - t_MD / p_MD)(1 - t_RC / p_RC), W_c = |mean_c b| + sd_c b, b = sigma_ref - sigma_prior
+        #   (estimator bias of the reference, by class: pair type x prior-epsilon bin)
+        # eligible (reference above t_RC, attractive prior, reference distance): identifiable pairs (prior epsilon of
+        # at least one share E) are corrected, the others keep the prior sigma; not eligible: sigma_train.
+        r6 = 2.0 ** (1.0 / 6.0)
+        sig_ref = meGO_LJ["rc_distance_sigma"] / r6
+        elig = (
+            (p_rc >= t_rc)
+            & (meGO_LJ["epsilon_prior"] > 0)
+            & meGO_LJ["sigma_prior"].notna()
+            & meGO_LJ["rc_distance_sigma"].notna()
+            & (meGO_LJ["rc_distance_sigma"] > 0)
+        )
+        bias = (sig_ref - meGO_LJ["sigma_prior"]).where(elig)
+        cls = sigma_bias_class(meGO_LJ)
+        grp = bias.groupby(cls)
+        b_mean, b_sd, b_n = cls.map(grp.mean()), cls.map(grp.std()), cls.map(grp.count())
+        few = b_n.fillna(0) < 10  # small classes: the bias over all eligible pairs
+        b_mean = b_mean.where(~few, bias.mean())
+        b_sd = b_sd.where(~few, bias.std())
+        width = (b_mean.abs() + b_sd.fillna(0.0)).fillna(0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            lam = ((1.0 - t_md / p_md) * (1.0 - t_rc / p_rc)).clip(0.0, 1.0).fillna(0.0)
+        ident = elig & (meGO_LJ["epsilon_prior"] >= E)
+        sig_d = meGO_LJ["sigma_prior"] + lam * (sigma_att - sig_ref)
+        # bound: never further from sigma_train than the class width or the current distance, whichever is larger
+        # (a pair already outside the window can only stay or approach sigma_train; no change keeps the prior)
+        half = np.maximum(width, (meGO_LJ["sigma_prior"] - sigma_att).abs())
+        sig_d = sig_d.clip(lower=sigma_att - half, upper=sigma_att + half)
+        sig_new = sigma_att.where(~elig, meGO_LJ["sigma_prior"])
+        sig_new = sig_new.where(~ident, sig_d)
+        sigma_att = sig_new.where(sig_new > 0, sigma_att)
+        n_att = int(att.sum())
+        if n_att:
+            n_id, n_el = int((att & ident).sum()), int((att & elig).sum())
+            _term.note(
+                f"sigma_rule damped: {n_id} of {n_att} attractive pairs corrected (mean lambda "
+                f"{lam[att & ident].mean() if n_id else 0:.3f}), {n_el - n_id} below one share keep the prior "
+                f"sigma, {n_att - n_el} set to the training sigma"
+            )
     if getattr(parameters, "hbond_learn", "learn") == "fixed":
         # H-bond triplet keeps the prior geometry: sigma of the prior, or of the mg prior if the prior is not attractive
         tri = hbond_triplet_mask(meGO_LJ)
@@ -624,6 +685,7 @@ def init_LJ_datasets(meGO_ensemble, matrices, args):
         "p_floor",
         "p_floor_rc",
         "rc_distance",
+        "rc_distance_sigma",
         "rc_probability",
         "learned",
     ]

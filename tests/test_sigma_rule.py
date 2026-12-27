@@ -47,7 +47,7 @@ def run(rule, df=None, logit_rule=False):
 
 def test_default_is_absolute():
     assert arguments.args_dict["--sigma_rule"]["default"] == "absolute"
-    assert arguments.args_dict["--sigma_rule"]["choices"] == ["absolute", "gated"]
+    assert arguments.args_dict["--sigma_rule"]["choices"] == ["absolute", "gated", "damped"]
     out = lj.set_sig_epsilon(rows(), argparse.Namespace(scale="temperature"))
     assert np.allclose(out["sigma"], rows()["distance"] / R6)
 
@@ -93,3 +93,90 @@ def test_gated_stays_between_prior_and_training():
 def test_gated_needs_an_attractive_prior():
     out = run("gated", rows(eps_prior=(1.0, -1e-6, 0.1)))
     assert out["sigma"].iloc[1] == pytest.approx(0.50 / R6)
+
+
+# --- damped ---------------------------------------------------------------------------------------------------
+
+
+def damped_rows(n=12, d_ref_shift=0.0, eps_prior=1.0, rc_prob=0.2):
+    """n side chain-side chain pairs of one class; prior sigma at d_train / 2^(1/6) - 0.01, reference measured
+    at the prior r_min plus a constant bias of 0.005 nm, plus d_ref_shift."""
+    sig_p = 0.40
+    d_tr = (sig_p + 0.01) * R6
+    return pd.DataFrame(
+        {
+            "ai": [f"CB_P_{i}" for i in range(n)],
+            "aj": [f"CG_P_{i + 20}" for i in range(n)],
+            "probability": 0.6,
+            "rc_probability": rc_prob,
+            "md_threshold": 0.01,
+            "p_floor": 0.001,
+            "epsilon_0": 0.3,
+            "temperature": 300.0,
+            "n_eff": 1.0,
+            "epsilon_prior": eps_prior,
+            "sigma_prior": sig_p + 0.001 * np.arange(n),
+            "mg_epsilon": eps_prior,
+            "mg_sigma": sig_p,
+            "distance": d_tr,
+            "rc_distance": d_tr,
+            "rc_distance_sigma": (sig_p + 0.001 * np.arange(n)) * R6 + 0.005 + d_ref_shift,
+            "rep": 1e-6,
+        }
+    )
+
+
+def test_damped_choice():
+    assert "damped" in arguments.args_dict["--sigma_rule"]["choices"]
+
+
+def test_damped_fixed_point_when_training_equals_reference():
+    df = damped_rows(eps_prior=3.0)
+    df["rc_distance_sigma"] = df["distance"]
+    df["rc_probability"] = df["probability"]
+    out = run("damped", df)
+    assert np.allclose(out["sigma"], df["sigma_prior"])
+
+
+def test_damped_step_and_bound():
+    df = damped_rows(eps_prior=3.0)
+    out = run("damped", df)
+    lam = (1 - 0.001 / 0.6) * (1 - 0.001 / 0.2)
+    s_tr = df["distance"] / R6
+    s_ref = df["rc_distance_sigma"] / R6
+    raw = df["sigma_prior"] + lam * (s_tr - s_ref)
+    b = s_ref - df["sigma_prior"]
+    w = np.maximum(abs(b.mean()) + b.std(), (df["sigma_prior"] - s_tr).abs())
+    assert np.allclose(out["sigma"], raw.clip(s_tr - w, s_tr + w))
+    assert (np.abs(out["sigma"] - s_tr) <= w + 1e-12).all()
+
+
+def test_damped_bound_stops_walking_away():
+    # a reference reading far too long would push sigma away from sigma_train; it can move at most to the window
+    df = damped_rows(eps_prior=3.0)
+    df.loc[0, "rc_distance_sigma"] += 0.2
+    out = run("damped", df)
+    s_tr = df["distance"].iloc[0] / R6
+    b = df["rc_distance_sigma"] / R6 - df["sigma_prior"]
+    w = max(abs(b.mean()) + b.std(), abs(df["sigma_prior"].iloc[0] - s_tr))
+    assert abs(out["sigma"].iloc[0] - s_tr) <= w + 1e-12
+
+
+def test_damped_weak_prior_keeps_sigma():
+    # prior epsilon below one share E = kB T / n_eff (2.49 kJ/mol at 300 K, n_eff 1): prior sigma kept
+    df = damped_rows(eps_prior=1.0)
+    out = run("damped", df)
+    E = lj.KB_KJ_MOL_K * 300.0
+    assert (df["epsilon_prior"] < E).all()
+    assert np.allclose(out["sigma"], df["sigma_prior"])
+
+
+def test_damped_reference_below_threshold_takes_training():
+    df = damped_rows(eps_prior=3.0, rc_prob=0.0005)
+    out = run("damped", df)
+    assert np.allclose(out["sigma"], df["distance"] / R6)
+
+
+def test_damped_energies_unchanged():
+    df = damped_rows(eps_prior=3.0)
+    assert np.allclose(run("damped", df)["epsilon"], run("absolute", damped_rows(eps_prior=3.0))["epsilon"])

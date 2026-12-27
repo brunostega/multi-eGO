@@ -134,14 +134,20 @@ _args_dict_shared = {
     "--sigma_rule": {
         "default": "absolute",
         "type": str,
-        "choices": ["absolute", "gated"],
+        "choices": ["absolute", "gated", "damped"],
         "help": "Sigma of learned attractive pairs. absolute (default): sigma = sigma_train = d_train / 2^(1/6). "
         "gated: if the reference probability is above its threshold t_RC and the prior is attractive, the prior "
         "sigma is pulled towards sigma_train by the fraction of the probability change, "
         "sigma = sigma_prior + a * (sigma_train - sigma_prior), a = min(1, |change| / N), with change and N the "
         "probability change and normalisation of the energy step (log-odds and |logit(t_RC)| with logit, else log "
         "ratio and |ln t_RC|); otherwise sigma_train. Equal probabilities keep the prior sigma, and sigma always "
-        "stays between the prior and the training value. Pairs below md_threshold keep the prior as before.",
+        "stays between the prior and the training value. damped: sigma = clip(sigma_prior + lambda (sigma_train - "
+        "sigma_ref); sigma_train +- max(W, |sigma_prior - sigma_train|)), lambda = (1 - t_MD/p_MD)(1 - t_RC/p_RC), sigma_ref from the reference distance "
+        "in the same distance_mode, W = |mean b| + sd b of the reference's estimator bias b = sigma_ref - sigma_prior "
+        "in the pair's class (pair type x prior-epsilon bin); applied to pairs whose prior epsilon is at least one "
+        "share of a residue contact (E, e.g. kB T / n_eff), the others keep the prior sigma; with the reference below "
+        "t_RC or no attractive prior, sigma_train. Training equal to reference returns the prior sigma, and the "
+        "fixed point under iteration is d_ref = d_train. Pairs below md_threshold keep the prior as before.",
     },
     "--learn_local_pairs": {
         "default": "all",
