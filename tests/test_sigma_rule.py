@@ -47,7 +47,7 @@ def run(rule, df=None, logit_rule=False):
 
 def test_default_is_absolute():
     assert arguments.args_dict["--sigma_rule"]["default"] == "absolute"
-    assert arguments.args_dict["--sigma_rule"]["choices"] == ["absolute", "gated", "damped"]
+    assert arguments.args_dict["--sigma_rule"]["choices"] == ["absolute", "gated", "damped", "resolved"]
     out = lj.set_sig_epsilon(rows(), argparse.Namespace(scale="temperature"))
     assert np.allclose(out["sigma"], rows()["distance"] / R6)
 
@@ -175,6 +175,91 @@ def test_damped_reference_below_threshold_takes_training():
     df = damped_rows(eps_prior=3.0, rc_prob=0.0005)
     out = run("damped", df)
     assert np.allclose(out["sigma"], df["distance"] / R6)
+
+
+# --- resolved -------------------------------------------------------------------------------------------------
+
+
+def resolved_rows(d_tr=(0.45, 0.45, 0.45), d_ref=(0.45, 0.47, 0.50), s_tr=0.03, s_ref=0.03, rc_prob=0.2, eps_prior=0.3):
+    """Three attractive pairs with prior sigma 0.40; training spread s_tr, reference spread s_ref."""
+    n = len(d_tr)
+    return pd.DataFrame(
+        {
+            "ai": [f"CB_P_{i}" for i in range(n)],
+            "aj": [f"CG_P_{i + 20}" for i in range(n)],
+            "probability": 0.6,
+            "rc_probability": rc_prob,
+            "md_threshold": 0.01,
+            "p_floor": 0.001,
+            "epsilon_0": 0.3,
+            "temperature": 300.0,
+            "n_eff": 1.0,
+            "epsilon_prior": eps_prior,
+            "sigma_prior": 0.40,
+            "mg_epsilon": eps_prior,
+            "mg_sigma": 0.40,
+            "distance": list(d_tr),
+            "rc_distance": list(d_ref),
+            "rc_distance_sigma": list(d_ref),
+            "train_spread": s_tr,
+            "rc_spread": s_ref,
+            "rep": 1e-6,
+        }
+    )
+
+
+def run_resolved(df, c=None):
+    p = argparse.Namespace(scale="temperature", sigma_rule="resolved")
+    if c is not None:
+        p.sigma_resolve_c = c
+    return lj.set_sig_epsilon(df, p)
+
+
+def test_resolved_option_defaults():
+    assert "resolved" in arguments.args_dict["--sigma_rule"]["choices"]
+    assert arguments.args_dict["--sigma_resolve_c"]["default"] == 1.0
+
+
+def test_resolved_fixed_point_when_training_equals_reference():
+    df = resolved_rows(d_ref=(0.45, 0.45, 0.45))
+    df["rc_probability"] = df["probability"]
+    out = run_resolved(df)
+    assert np.allclose(out["sigma"], df["sigma_prior"])
+
+
+def test_resolved_moves_only_pairs_beyond_c_spreads():
+    # spread 0.03: |0.45 - 0.45| = 0 keep, |0.45 - 0.47| = 0.02 keep, |0.45 - 0.50| = 0.05 > 0.03 learn
+    out = run_resolved(resolved_rows())
+    assert out["sigma"].iloc[0] == pytest.approx(0.40)
+    assert out["sigma"].iloc[1] == pytest.approx(0.40)
+    assert out["sigma"].iloc[2] == pytest.approx(0.45 / R6)
+
+
+def test_resolved_c_changes_the_cut():
+    # c = 0.5: threshold 0.015, so the 0.02 shift is learned too; c = 2: threshold 0.06, nothing learned
+    out = run_resolved(resolved_rows(), c=0.5)
+    assert out["sigma"].iloc[1] == pytest.approx(0.45 / R6)
+    out = run_resolved(resolved_rows(), c=2.0)
+    assert np.allclose(out["sigma"], 0.40)
+
+
+def test_resolved_pooled_spread_and_floor():
+    # training spread 0.0 (floored at 0.01), reference spread 0.05: pooled sqrt((0.01^2 + 0.05^2) / 2) = 0.0361
+    df = resolved_rows(d_ref=(0.45, 0.48, 0.49), s_tr=0.0, s_ref=0.05)
+    out = run_resolved(df)
+    assert out["sigma"].iloc[1] == pytest.approx(0.40)  # 0.03 < 0.0361
+    assert out["sigma"].iloc[2] == pytest.approx(0.45 / R6)  # 0.04 > 0.0361
+
+
+def test_resolved_reference_below_threshold_takes_training():
+    out = run_resolved(resolved_rows(rc_prob=0.0005))
+    assert np.allclose(out["sigma"], 0.45 / R6)
+
+
+def test_resolved_rejects_nonpositive_c():
+    ns = argparse.Namespace(system="s", egos="production", input_refs=[], sigma_rule="resolved", sigma_resolve_c=0.0)
+    with pytest.raises(ValueError, match="sigma_resolve_c"):
+        arguments.validate_args(ns)
 
 
 def test_damped_energies_unchanged():

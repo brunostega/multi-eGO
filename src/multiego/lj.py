@@ -219,6 +219,7 @@ def hbond_triplet_mask(meGO_LJ):
 
 BACKBONE_ATOMS = {"N", "H", "CA", "C", "O", "O1", "O2", "OXT", "OT1", "OT2"}
 DAMPED_EPS_BINS = [-np.inf, 0.1, 0.3, 1.0, np.inf]
+SPREAD_FLOOR = 0.01  # nm, the smoothing width of the PMF estimator
 
 
 def sigma_bias_class(meGO_LJ):
@@ -490,6 +491,38 @@ def set_sig_epsilon(meGO_LJ, parameters):
                 f"{lam[att & ident].mean() if n_id else 0:.3f}), {n_el - n_id} below one share keep the prior "
                 f"sigma, {n_att - n_el} set to the training sigma"
             )
+    if getattr(parameters, "sigma_rule", "absolute") == "resolved":
+        # learn the distance only where it has moved by more than its own spread:
+        #   sigma = sigma_train if |d_train - d_ref| > c * s,  s = sqrt((s_train^2 + s_ref^2) / 2),
+        #   s = d_pmf - d_softmin of each matrix (floored at SPREAD_FLOOR); otherwise sigma_prior.
+        # pairs without a reference distance (reference below t_RC) or without an attractive prior: sigma_train.
+        # training equal to reference gives d_train = d_ref, so the prior sigma is returned for every pair.
+        if "rc_distance_sigma" not in meGO_LJ.columns or "train_spread" not in meGO_LJ.columns:
+            raise ValueError("sigma_rule resolved needs the reference distance and the distance spread columns")
+        c_res = float(getattr(parameters, "sigma_resolve_c", 1.0))
+        d_ref = meGO_LJ["rc_distance_sigma"]
+        s_tr = meGO_LJ["train_spread"].clip(lower=SPREAD_FLOOR).fillna(SPREAD_FLOOR)
+        s_rc = meGO_LJ.get("rc_spread", pd.Series(np.nan, index=meGO_LJ.index)).clip(lower=SPREAD_FLOOR)
+        s_rc = s_rc.fillna(SPREAD_FLOOR)
+        spread = np.sqrt((s_tr**2 + s_rc**2) / 2.0)
+        elig = (
+            (p_rc >= t_rc)
+            & (meGO_LJ["epsilon_prior"] > 0)
+            & meGO_LJ["sigma_prior"].notna()
+            & d_ref.notna()
+            & (d_ref > 0)
+        )
+        moved = (meGO_LJ["distance"] - d_ref).abs() > c_res * spread
+        keep = elig & ~moved
+        sigma_att = sigma_att.where(~keep, meGO_LJ["sigma_prior"])
+        n_att = int(att.sum())
+        if n_att:
+            n_el, n_keep = int((att & elig).sum()), int((att & keep).sum())
+            _term.note(
+                f"sigma_rule resolved (c = {c_res:g}): {n_el - n_keep} of {n_att} attractive pairs moved by more than "
+                f"c x spread take the training sigma, {n_keep} keep the prior sigma, {n_att - n_el} without a "
+                f"reference distance take the training sigma"
+            )
     if getattr(parameters, "hbond_learn", "learn") == "fixed":
         # H-bond triplet keeps the prior geometry: sigma of the prior, or of the mg prior if the prior is not attractive
         tri = hbond_triplet_mask(meGO_LJ)
@@ -686,6 +719,8 @@ def init_LJ_datasets(meGO_ensemble, matrices, args):
         "p_floor_rc",
         "rc_distance",
         "rc_distance_sigma",
+        "rc_spread",
+        "train_spread",
         "rc_probability",
         "learned",
     ]

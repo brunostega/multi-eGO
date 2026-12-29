@@ -598,7 +598,10 @@ def _load_reference_matrix(reference, ensemble, args):
     if args.symmetry:
         contact_matrix = _symmetrize_reference_contacts(contact_matrix, args.symmetry, ensemble.topology_dataframe)
 
-    # reference distance in the same mode as the training distance (sigma_rule damped); walls keep rc_distance
+    # spread of the reference in-contact distance (pmf - softmin), for sigma_rule resolved
+    contact_matrix["rc_spread"] = distance_spread(contact_matrix, "rc_distance", "rc_distance_pmf")
+
+    # reference distance in the same mode as the training distance (sigma_rule damped, resolved); walls keep rc_distance
     contact_matrix["rc_distance_sigma"] = select_reference_distance(
         contact_matrix, getattr(args, "distance_mode", "softmin")
     )
@@ -681,6 +684,19 @@ def select_train_distance(contact_matrix, mode, path=""):
     alt = contact_matrix[col].astype("float64")
     contact_matrix["distance"] = alt.where(alt > 0, contact_matrix["distance"])
     return contact_matrix
+
+
+def distance_spread(contact_matrix, softmin_col, pmf_col):
+    """
+    Spread of a pair's in-contact distance distribution, measured as the gap between the PMF maximum and the soft-min
+    (``pmf_col - softmin_col``), for ``sigma_rule resolved``. NaN where the matrix has no PMF column or the PMF
+    distance is 0 (no histogram); the learning rule floors the spread at ``SPREAD_FLOOR``.
+    """
+    if pmf_col not in contact_matrix.columns:
+        return pd.Series(np.nan, index=contact_matrix.index)
+    pmf = contact_matrix[pmf_col].astype("float64")
+    soft = contact_matrix[softmin_col].astype("float64")
+    return (pmf - soft).where(pmf > 0)
 
 
 def select_reference_distance(contact_matrix, mode):
@@ -799,6 +815,8 @@ def _load_train_matrix(
         computed_contact_matrices.add(train_name)
 
     contact_matrix = train_contact_matrices_general[train_name].copy()
+    # spread of the in-contact distance (pmf - softmin), before distance is switched (sigma_rule resolved)
+    contact_matrix["train_spread"] = distance_spread(contact_matrix, "distance", "distance_pmf")
     contact_matrix = select_train_distance(contact_matrix, getattr(args, "distance_mode", "softmin"), path)
 
     ref_name = f"{args.system}/{reference['reference']}/{reference['matrix']}".replace("/", "_")

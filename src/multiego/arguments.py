@@ -134,7 +134,7 @@ _args_dict_shared = {
     "--sigma_rule": {
         "default": "absolute",
         "type": str,
-        "choices": ["absolute", "gated", "damped"],
+        "choices": ["absolute", "gated", "damped", "resolved"],
         "help": "Sigma of learned attractive pairs. absolute (default): sigma = sigma_train = d_train / 2^(1/6). "
         "gated: if the reference probability is above its threshold t_RC and the prior is attractive, the prior "
         "sigma is pulled towards sigma_train by the fraction of the probability change, "
@@ -147,7 +147,19 @@ _args_dict_shared = {
         "in the pair's class (pair type x prior-epsilon bin); applied to pairs whose prior epsilon is at least one "
         "share of a residue contact (E, e.g. kB T / n_eff), the others keep the prior sigma; with the reference below "
         "t_RC or no attractive prior, sigma_train. Training equal to reference returns the prior sigma, and the "
-        "fixed point under iteration is d_ref = d_train. Pairs below md_threshold keep the prior as before.",
+        "fixed point under iteration is d_ref = d_train. resolved: sigma = sigma_train where the training and "
+        "reference distances (same distance_mode) differ by more than c times the pooled spread of the in-contact "
+        "distance, |d_train - d_ref| > c sqrt((s_train^2 + s_ref^2)/2), s = d_pmf - d_softmin of each matrix "
+        "(floored at 0.01 nm); otherwise sigma_prior; c from --sigma_resolve_c. Pairs without a reference distance "
+        "(reference below t_RC) or without an attractive prior take sigma_train. Training equal to reference returns "
+        "the prior sigma. Needs matrices with the distance_pmf column. Pairs below md_threshold keep the prior as before.",
+    },
+    "--sigma_resolve_c": {
+        "default": 1.0,
+        "type": float,
+        "help": "sigma_rule resolved: a pair learns the training sigma when |d_train - d_ref| exceeds this many pooled "
+        "spreads of its in-contact distance (default 1: the two peaks are separated by more than their width, about "
+        "62 percent overlap for two equal Gaussian peaks; 0.5 about 80 percent, 2 about 32 percent).",
     },
     "--learn_local_pairs": {
         "default": "all",
@@ -421,6 +433,8 @@ def validate_args(args):
     sigma_rule = getattr(args, "sigma_rule", "absolute")
     if sigma_rule not in args_dict["--sigma_rule"]["choices"]:
         raise ValueError(f"--sigma_rule ({sigma_rule}) must be one of {args_dict['--sigma_rule']['choices']}")
+    if float(getattr(args, "sigma_resolve_c", 1.0)) <= 0:
+        raise ValueError("--sigma_resolve_c must be positive")
     n_eff_floor = getattr(args, "n_eff_floor", "none")
     if n_eff_floor not in args_dict["--n_eff_floor"]["choices"]:
         raise ValueError(f"--n_eff_floor ({n_eff_floor}) must be one of {args_dict['--n_eff_floor']['choices']}")
